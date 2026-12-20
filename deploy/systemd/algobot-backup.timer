@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily algobot database backup (16:00 IST)
+
+[Timer]
+OnCalendar=*-*-* 16:00 Asia/Kolkata
+Unit=algobot-backup.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

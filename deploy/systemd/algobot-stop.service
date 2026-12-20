@@ -1,0 +1,6 @@
+[Unit]
+Description=Stop algobot after market close
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl stop algobot.service

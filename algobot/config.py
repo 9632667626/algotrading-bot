@@ -77,6 +77,11 @@ class Settings:
     kite_api_key: str | None
     kite_api_secret: str | None
     kite_access_token: str | None
+    kite_token_source: str      # env | ssm
+    kite_token_param: str
+    aws_region: str
+    login_reminder_at: dt.time
+    login_give_up_at: dt.time
 
     # Telegram
     telegram_mode: str  # user | bot
@@ -156,7 +161,7 @@ class Settings:
         if self.is_live:
             if not self.kite_api_key:
                 problems.append("KITE_API_KEY is missing")
-            if not self.kite_access_token:
+            if not self.kite_access_token and self.kite_token_source == "env":
                 problems.append("KITE_ACCESS_TOKEN is missing - run: python generate_kite_token.py")
         if self.entry_cancel_time <= self.market_open:
             problems.append("ENTRY_CANCEL_TIME must be after market open")
@@ -181,6 +186,11 @@ def load_settings(env_file: Path | None = None) -> Settings:
         kite_api_key=_get("KITE_API_KEY"),
         kite_api_secret=_get("KITE_API_SECRET"),
         kite_access_token=_get("KITE_ACCESS_TOKEN"),
+        kite_token_source=_choice("KITE_TOKEN_SOURCE", "env", {"env", "ssm"}),
+        kite_token_param=_get("KITE_TOKEN_PARAM", "/algobot/kite_access_token"),
+        aws_region=_get("AWS_REGION", "ap-south-1"),
+        login_reminder_at=_time("LOGIN_REMINDER_AT", "09:05"),
+        login_give_up_at=_time("LOGIN_GIVE_UP_AT", "15:00"),
         telegram_mode=_choice("TELEGRAM_MODE", "user", {"user", "bot"}),
         telegram_api_id=int(api_id) if api_id else None,
         telegram_api_hash=_get("TELEGRAM_API_HASH"),

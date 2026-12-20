@@ -1,0 +1,10 @@
+[Unit]
+Description=Start algobot on trading days (sends the Kite login link at 08:30 IST)
+
+[Timer]
+OnCalendar=Mon..Fri 08:30 Asia/Kolkata
+Unit=algobot.service
+Persistent=false
+
+[Install]
+WantedBy=timers.target

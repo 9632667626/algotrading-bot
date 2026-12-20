@@ -7,10 +7,14 @@
     python run_bot.py --status        # today's trades
     python run_bot.py --report        # P&L and statistics, last 30 days (--report 7 for a week)
     python run_bot.py --trade <id>    # full timeline of one trade
+    python run_bot.py --telegram-login  # one-time Telegram login on a new machine
 
 All signals, trades and actions are stored in data/algobot.db (SQLite).
 
-Every morning before market open:  python generate_kite_token.py
+Kite login each day:
+  * on your PC (KITE_TOKEN_SOURCE=env): python generate_kite_token.py before starting
+  * on AWS (KITE_TOKEN_SOURCE=ssm): the bot sends you the Kite login link on Telegram;
+    tap it, log in, and the bot starts trading by itself
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 import sys
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -29,6 +34,8 @@ from algobot.brokers import BrokerError, KiteBroker, PaperBroker
 from algobot.config import load_settings
 from algobot.db import Database, EventRepository, Reports, SignalRepository, TradeRepository
 from algobot.instruments import InstrumentResolver
+from algobot.kite_token import TokenProvider, kite_login_url
+from algobot.config import now_ist
 from algobot.signal_parser import parse_signal
 from algobot.telegram_source import run_listener
 from algobot.trade_manager import TradeManager
@@ -49,13 +56,25 @@ def setup_logging(log_file) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-def single_instance_lock():
-    """Stop two copies of the bot - or this bot and the old src/main.py - running at once (Windows).
+def single_instance_lock(settings=None):
+    """Stop two copies of the bot running at once.
 
-    Holds both the new lock and the one the old bot uses, so whichever starts second refuses to run.
+    Windows: also blocks the old src/main.py bot (holds its mutex too).
+    Linux/AWS: an exclusive lock on data/algobot.lock, released automatically if the process dies.
     """
     if os.name != "nt":
-        return True
+        import fcntl
+        lock_path = (settings.db_file.parent if settings else __import__("pathlib").Path("data")) / "algobot.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "w")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        handle.write(str(os.getpid()))
+        handle.flush()
+        return handle
     import ctypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -77,18 +96,18 @@ def confirm_live() -> bool:
     return False
 
 
-def build_broker(settings):
+def build_broker(settings, token: str | None):
     """Live: KiteBroker. Paper: PaperBroker, with real prices if the Kite token works."""
     if settings.is_live:
-        broker = KiteBroker(settings)
+        broker = KiteBroker(settings, token)
         user = broker.check_session()
         logger.info("Kite session OK (user %s)", user)
         return broker, InstrumentResolver(broker.instruments)
 
     market = None
-    if settings.kite_api_key and settings.kite_access_token:
+    if settings.kite_api_key and token:
         try:
-            market = KiteBroker(settings)
+            market = KiteBroker(settings, token)
             market.check_session()
             logger.info("Paper mode with LIVE Kite prices (no orders are sent to Kite)")
         except BrokerError as exc:
@@ -98,6 +117,50 @@ def build_broker(settings):
         logger.warning("Paper mode WITHOUT live prices (no Kite token). Entries fill at the trigger instantly.")
     broker = PaperBroker(market)
     return broker, (InstrumentResolver(market.instruments) if market else None)
+
+
+def _token_works(settings, token: str) -> bool:
+    try:
+        KiteBroker(settings, token).check_session()
+        return True
+    except BrokerError as exc:
+        logger.warning("%s", exc)
+        return False
+
+
+async def obtain_token(settings, notify, provider: TokenProvider | None = None,
+                       poll_seconds: float = 10.0) -> str | None:
+    """Today's working Kite token, waiting for the phone login if needed.
+
+    Returns None if there is no token and the bot should not trade today (it has told you why).
+    """
+    provider = provider or TokenProvider(settings)
+    token = await asyncio.to_thread(provider.current)
+    if token and await asyncio.to_thread(_token_works, settings, token):
+        return token
+
+    if provider.source == "env":
+        if settings.is_live:
+            raise BrokerError("Kite access token missing or expired - run: python generate_kite_token.py")
+        return None  # paper mode can run without prices
+
+    link = kite_login_url(settings.kite_api_key)
+    logger.info("Waiting for today's Kite login: %s", link)
+    await notify(f"🔑 Good morning! Tap to log in to Kite so the bot can trade today:\n{link}")
+    reminded = False
+    while True:
+        await asyncio.sleep(poll_seconds)
+        token = await asyncio.to_thread(provider.current)
+        if token and await asyncio.to_thread(_token_works, settings, token):
+            logger.info("Kite login received")
+            return token
+        now = now_ist().time()
+        if not reminded and now >= settings.login_reminder_at:
+            reminded = True
+            await notify(f"⏰ Reminder: Kite login still pending - the bot is NOT trading yet.\n{link}")
+        if now >= settings.login_give_up_at:
+            await notify("❌ No Kite login today - the bot will not trade today.")
+            return None
 
 
 def open_database(settings):
@@ -110,26 +173,79 @@ def open_database(settings):
 
 
 async def run(settings) -> int:
-    broker, resolver = build_broker(settings)
-    if resolver:
-        await asyncio.to_thread(resolver.preload, ("NIFTY",))
-    db, trades = open_database(settings)
-    logger.info("Database: %s", settings.db_file)
-    manager = TradeManager(settings, broker, resolver, trades,
-                           signals=SignalRepository(db, settings.trade_mode),
-                           events=EventRepository(db, settings.trade_mode))
-    await manager.start()
-    logger.info("Bot ready | mode=%s | lots=%s | product=%s | target=+%s | entry buffer=%s | cutoff=%s",
-                settings.trade_mode.upper(), settings.lots_per_trade, settings.order_product,
-                settings.target_points, settings.entry_limit_buffer, settings.entry_cancel_time.strftime("%H:%M"))
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    if os.name != "nt":  # systemd stops the bot with SIGTERM: shut down cleanly
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, main_task.cancel)
+
+    notifier = {"fn": None}
+    ready = asyncio.Event()
+    holder: dict = {}
+
+    async def notify(text: str) -> None:
+        logger.info("Alert: %s", text.replace("\n", " | "))
+        if notifier["fn"]:
+            await notifier["fn"](text)
+
+    def set_notifier(fn):
+        notifier["fn"] = fn
+        if "manager" in holder:
+            holder["manager"].notifier = fn
+
+    async def on_message(text, ref):
+        await ready.wait()            # messages that arrive during login are handled once trading starts
+        await holder["manager"].handle_message(text, ref)
+
+    # Telegram first, so the login link can be sent to you.
+    listener = asyncio.create_task(run_listener(settings, on_message, set_notifier))
+    for _ in range(120):
+        if notifier["fn"] or listener.done():
+            break
+        await asyncio.sleep(0.5)
+    if listener.done():
+        listener.result()  # raises the Telegram error
+
+    db = manager = None
     try:
-        def set_notifier(fn):
-            manager.notifier = fn
-        await run_listener(settings, manager.handle_message, set_notifier)
+        token = await obtain_token(settings, notify)
+        if token is None and settings.is_live:
+            return 0
+        broker, resolver = build_broker(settings, token)
+        if resolver:
+            await asyncio.to_thread(resolver.preload, ("NIFTY",))
+        db, trades = open_database(settings)
+        logger.info("Database: %s", settings.db_file)
+        manager = TradeManager(settings, broker, resolver, trades,
+                               signals=SignalRepository(db, settings.trade_mode),
+                               events=EventRepository(db, settings.trade_mode))
+        manager.notifier = notifier["fn"]
+        holder["manager"] = manager
+        await manager.start()
+        logger.info("Bot ready | mode=%s | lots=%s | product=%s | target=+%s | entry buffer=%s | cutoff=%s",
+                    settings.trade_mode.upper(), settings.lots_per_trade, settings.order_product,
+                    settings.target_points, settings.entry_limit_buffer, settings.entry_cancel_time.strftime("%H:%M"))
+        kite_state = "Kite OK" if token else "no Kite prices (paper dry-run)"
+        await notify(f"✅ Bot running ({settings.trade_mode.upper()}) - {kite_state}, listening for signals")
+        ready.set()
+        await listener
     finally:
-        await manager.stop()
-        logger.info("Today's trades:\n%s", manager.summary())
-        db.close()
+        if manager is not None:
+            await manager.stop()
+            summary = manager.summary()
+            logger.info("Today's trades:\n%s", summary)
+            try:
+                await asyncio.wait_for(notify(f"🛑 Bot stopped. Today:\n{summary}"), timeout=10)
+            except Exception:
+                pass
+        if not listener.done():
+            listener.cancel()
+            try:
+                await listener
+            except (asyncio.CancelledError, Exception):
+                pass
+        if db is not None:
+            db.close()
     return 0
 
 
@@ -143,6 +259,8 @@ def main() -> int:
     parser.add_argument("--report", nargs="?", const=30, type=int, metavar="DAYS",
                         help="P&L and statistics for the last DAYS days (default 30)")
     parser.add_argument("--trade", metavar="ID", help="show the full timeline of one trade")
+    parser.add_argument("--telegram-login", action="store_true",
+                        help="one-time Telegram login on a new machine (creates the session file)")
     args = parser.parse_args()
 
     if args.parse is not None:
@@ -173,6 +291,12 @@ def main() -> int:
         db.close()
         return 0
 
+    if args.telegram_login:
+        from algobot.telegram_source import telegram_login
+        who = asyncio.run(telegram_login(settings))
+        print(f"Telegram login OK as {who}. Session saved to {settings.telegram_session}.session")
+        return 0
+
     problems = settings.validate()
     if problems:
         for p in problems:
@@ -184,15 +308,15 @@ def main() -> int:
                      CONFIRM_TEXT)
         return 2
 
-    lock = single_instance_lock()
+    lock = single_instance_lock(settings)
     if lock is None:
         logger.error("Another copy of the bot (or the old src/main.py bot) is already running. Close it first.")
         return 1
 
     try:
         return asyncio.run(run(settings))
-    except KeyboardInterrupt:
-        logger.info("Stopped by user")
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logger.info("Stopped")
         return 0
     except BrokerError as exc:
         logger.error("%s", exc)

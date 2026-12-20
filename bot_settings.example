@@ -11,8 +11,16 @@ TRADE_MODE=paper
 # ---- Kite Connect ----------------------------------------------------
 KITE_API_KEY=your_kite_api_key
 KITE_API_SECRET=your_kite_api_secret
-# Refreshed every morning by: python generate_kite_token.py
+# Where today's Kite token comes from:
+#   env = KITE_ACCESS_TOKEN below, refreshed each morning by: python generate_kite_token.py  (your PC)
+#   ssm = phone login on AWS: the bot sends you the Kite login link on Telegram (see deploy/DEPLOY.md)
+KITE_TOKEN_SOURCE=env
 KITE_ACCESS_TOKEN=
+# KITE_TOKEN_PARAM=/algobot/kite_access_token
+# AWS_REGION=ap-south-1
+# Phone login: reminder if not logged in by this time; stop waiting (no trading today) at this time
+# LOGIN_REMINDER_AT=09:05
+# LOGIN_GIVE_UP_AT=15:00
 
 # ---- Telegram --------------------------------------------------------
 # user = log in as your own Telegram account (works for any channel you have joined)

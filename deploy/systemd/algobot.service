@@ -1,0 +1,23 @@
+[Unit]
+Description=algobot - Telegram signal to Zerodha Kite trading bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=algobot
+Group=algobot
+WorkingDirectory=/opt/algobot
+ExecStart=/opt/algobot/venv/bin/python run_bot.py
+# Clean shutdown: the bot cancels pending entries and sends the day's summary on SIGTERM
+KillSignal=SIGTERM
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=30
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Stop algobot at 15:45 IST on trading days
+
+[Timer]
+OnCalendar=Mon..Fri 15:45 Asia/Kolkata
+Unit=algobot-stop.service
+Persistent=false
+
+[Install]
+WantedBy=timers.target

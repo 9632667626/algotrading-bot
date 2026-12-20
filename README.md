@@ -72,6 +72,10 @@ All database code is in `algobot/db.py`; the trading logic has no SQL.
 - Open the file with the free **DB Browser for SQLite** app, even while the bot is running.
 - Back it up regularly (on AWS: a daily copy to S3).
 
+## Running on AWS
+
+See [deploy/DEPLOY.md](deploy/DEPLOY.md): EC2 t4g.micro in Mumbai, systemd timers (Mon–Fri 08:30–15:45 IST), and a 20-second Kite login from your phone each morning via a Telegram link.
+
 ## Tests
 
 ```

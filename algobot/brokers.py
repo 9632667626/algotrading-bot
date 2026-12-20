@@ -31,15 +31,16 @@ class BrokerError(RuntimeError):
 class KiteBroker:
     name = "kite"
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, access_token: str | None = None):
         try:
             from kiteconnect import KiteConnect
         except ImportError as exc:  # pragma: no cover
             raise BrokerError("kiteconnect is not installed. Run: pip install kiteconnect") from exc
-        if not settings.kite_api_key or not settings.kite_access_token:
-            raise BrokerError("KITE_API_KEY / KITE_ACCESS_TOKEN missing - run: python generate_kite_token.py")
+        token = access_token or settings.kite_access_token
+        if not settings.kite_api_key or not token:
+            raise BrokerError("KITE_API_KEY / Kite access token missing - log in to Kite first")
         self.kite = KiteConnect(api_key=settings.kite_api_key)
-        self.kite.set_access_token(settings.kite_access_token)
+        self.kite.set_access_token(token)
 
     # ---- session / market data -------------------------------------------------
     def check_session(self) -> str:

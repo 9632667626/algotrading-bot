@@ -76,6 +76,21 @@ async def run_user_listener(s: Settings, on_message: Handler, set_notifier: Noti
         await client.disconnect()
 
 
+async def telegram_login(s: Settings) -> str:
+    """One-time interactive Telegram login (asks for the code Telegram sends you) that creates
+    the .session file. Run it once on a new machine: python run_bot.py --telegram-login"""
+    from telethon import TelegramClient
+
+    client = TelegramClient(s.telegram_session, s.telegram_api_id, s.telegram_api_hash)
+    await client.start(phone=s.telegram_phone)
+    me = await client.get_me()
+    for ref in s.telegram_chats:
+        entity = await client.get_entity(_chat_ref(ref))
+        logger.info("Can read signal chat '%s' (id %s)", getattr(entity, "title", ref), entity.id)
+    await client.disconnect()
+    return getattr(me, "username", None) or str(me.id)
+
+
 async def run_bot_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None) -> None:
     try:
         from telegram import Update
