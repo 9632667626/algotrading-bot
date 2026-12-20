@@ -1,0 +1,5 @@
+kiteconnect>=5.0
+telethon>=1.36
+python-telegram-bot>=21.0
+python-dotenv>=1.0
+pytest>=8.0

@@ -1,0 +1,90 @@
+# Settings for run_bot.py. Copy the lines you need into your .env file.
+# Values in your existing .env with the same names (KITE_*, TELEGRAM_*) are reused as-is.
+
+# ---- Mode ------------------------------------------------------------
+# paper = simulated orders (uses live Kite prices if the token is valid)
+# live  = REAL orders
+TRADE_MODE=paper
+# Needed for live mode without typing it at the prompt:
+# LIVE_TRADING_CONFIRM=YES_I_ACCEPT_REAL_ORDERS
+
+# ---- Kite Connect ----------------------------------------------------
+KITE_API_KEY=your_kite_api_key
+KITE_API_SECRET=your_kite_api_secret
+# Refreshed every morning by: python generate_kite_token.py
+KITE_ACCESS_TOKEN=
+
+# ---- Telegram --------------------------------------------------------
+# user = log in as your own Telegram account (works for any channel you have joined)
+# bot  = a bot that is ADMIN of the channel
+TELEGRAM_MODE=user
+TELEGRAM_API_ID=your_api_id_from_my.telegram.org
+TELEGRAM_API_HASH=your_api_hash
+TELEGRAM_PHONE=+91XXXXXXXXXX
+# TELEGRAM_BOT_TOKEN=only_for_bot_mode
+# Signal chat: @username or numeric id (-100...). Several: comma separated.
+TELEGRAM_CHANNEL_ID=@your_signal_channel
+# TELEGRAM_SESSION=trading_bot_session
+
+# ---- Trade parameters ------------------------------------------------
+LOTS_PER_TRADE=1
+# Live mode requires NRML (the exit GTT is NRML)
+ORDER_PRODUCT=NRML
+# Entry: BUY SL, trigger = signal price, limit = trigger + buffer
+ENTRY_LIMIT_BUFFER=1
+# Target = the target in the message ("Target: 162"); if the message has none, average fill + TARGET_POINTS
+TARGET_POINTS=10
+# Stop-loss: GTT trigger = message SL - SL_TRIGGER_OFFSET, sell limit = trigger - SL_LIMIT_BUFFER
+#   e.g. message SL 180 -> trigger 179 -> sell limit 177
+SL_TRIGGER_OFFSET=1
+SL_LIMIT_BUFFER=2
+# Pending entries are cancelled at this time; later signals are ignored
+ENTRY_CANCEL_TIME=15:15
+MARKET_OPEN=09:15
+MARKET_CLOSE=15:30
+# Repeat signals for the same strike/type (false = recommended):
+#   same entry price as a running trade      -> ignored
+#   new price while the earlier entry is pending -> old entry cancelled, new one placed
+#   new price after the earlier trade filled   -> taken as a second trade
+# true = every message is traded, no checks
+ALLOW_DUPLICATE_SIGNALS=false
+# Signals before market open: ignore | queue (placed at 09:15)
+OUTSIDE_HOURS_ACTION=ignore
+# Price already above the entry when the signal arrives (e.g. entry 165, LTP 170):
+#   market = buy now at market price; SL stays from the message; target = actual fill + TARGET_POINTS
+#            (sent as a LIMIT at LTP + MARKET_ENTRY_BUFFER so it can't fill far above the LTP;
+#             cancelled if not filled within MARKET_ENTRY_TIMEOUT_SECONDS)
+#   skip   = don't trade
+ABOVE_TRIGGER_ACTION=market
+MARKET_ENTRY_BUFFER=2
+MARKET_ENTRY_TIMEOUT_SECONDS=20
+# Ignore the signal if LTP is MORE than this many points above the entry
+#   e.g. entry 165: LTP 175 -> buy at market, LTP 177 -> ignored   (0 = no limit)
+MAX_CHASE_POINTS=10
+# Partly filled entry: wait this long, then cancel the rest and protect what filled
+PARTIAL_FILL_WAIT_SECONDS=60
+# Exit chase: if an exit order (GTT leg or immediate exit) hasn't filled after
+# EXIT_CHASE_AFTER_SECONDS, move its limit to LTP - EXIT_CHASE_OFFSET every
+# EXIT_CHASE_INTERVAL_SECONDS, at most EXIT_CHASE_MAX_TRIES times.
+EXIT_CHASE_AFTER_SECONDS=5
+EXIT_CHASE_INTERVAL_SECONDS=3
+EXIT_CHASE_MAX_TRIES=10
+EXIT_CHASE_OFFSET=1
+# Exit must be filled and the position flat within this time, or NEEDS_REVIEW (+ Telegram alert)
+EXIT_FILL_TIMEOUT_SECONDS=60
+
+# ---- Alerts ----------------------------------------------------------
+# Telegram messages for entry placed, filled + GTT, exited (with P&L), skipped, NEEDS_REVIEW
+TELEGRAM_ALERTS=true
+# user mode: blank = your own "Saved Messages"; bot mode: your numeric chat id with the bot
+# TELEGRAM_ALERT_CHAT=
+# Optional safety cap on quantity per order
+# MAX_QTY_PER_ORDER=1800
+POLL_INTERVAL_SECONDS=2
+
+# ---- Files -----------------------------------------------------------
+# SQLite database with every signal, trade and action (open it with "DB Browser for SQLite")
+# DB_FILE=data/algobot.db
+# Old JSON state file; imported into the database automatically once, then renamed *.imported.json
+# STATE_FILE=data/trades.json
+# LOG_FILE=logs/algobot.log

@@ -1,0 +1,128 @@
+"""Receive signal messages from Telegram.
+
+TELEGRAM_MODE=user (default) - Telethon logs in as YOUR Telegram account, so it can
+    read any channel/group you have joined, even ones you don't own. First run
+    asks for the login code Telegram sends you; after that the .session file is reused.
+TELEGRAM_MODE=bot - python-telegram-bot. Only works if your bot is an ADMIN of the
+    channel (or a member of the group with privacy mode off).
+
+TELEGRAM_CHANNEL_ID can be @username, a numeric ID like -1001234567890, or several
+separated by commas.
+
+Alerts (fills, exits, NEEDS_REVIEW) are sent to you on Telegram:
+  user mode - to TELEGRAM_ALERT_CHAT, or your own "Saved Messages" if not set
+  bot mode  - to TELEGRAM_ALERT_CHAT (your numeric chat id with the bot; send the bot /start first)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Awaitable, Callable
+
+from .config import Settings
+
+logger = logging.getLogger(__name__)
+
+Handler = Callable[[str, object], Awaitable[object]]
+NotifierSetter = Callable[[Callable[[str], Awaitable[None]]], None]
+
+
+def _chat_ref(value: str):
+    v = value.strip()
+    return int(v) if v.lstrip("-").isdigit() else v
+
+
+async def run_user_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None) -> None:
+    try:
+        from telethon import TelegramClient, events
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("telethon is not installed. Run: pip install telethon") from exc
+
+    client = TelegramClient(s.telegram_session, s.telegram_api_id, s.telegram_api_hash)
+    await client.start(phone=s.telegram_phone)
+    me = await client.get_me()
+    logger.info("Telegram: logged in as %s", getattr(me, "username", None) or me.id)
+
+    chats = []
+    for ref in s.telegram_chats:
+        entity = await client.get_entity(_chat_ref(ref))
+        chats.append(entity)
+        logger.info("Telegram: listening to '%s' (id %s)", getattr(entity, "title", ref), entity.id)
+
+    if set_notifier:
+        alert_to = _chat_ref(s.alert_chat) if s.alert_chat else "me"
+
+        async def notify(text: str) -> None:
+            try:
+                await client.send_message(alert_to, text)
+            except Exception:
+                logger.warning("Could not send Telegram alert", exc_info=True)
+        set_notifier(notify)
+        logger.info("Telegram alerts go to %s", "your Saved Messages" if alert_to == "me" else alert_to)
+
+    @client.on(events.NewMessage(chats=chats))
+    async def _new(event):
+        text = event.raw_text or ""
+        logger.info("Telegram message %s: %s", event.id, text.replace("\n", " | ")[:200])
+        try:
+            await on_message(text, f"{event.chat_id}:{event.id}")
+        except Exception:
+            logger.exception("Error while handling Telegram message %s", event.id)
+
+    try:
+        await client.run_until_disconnected()
+    finally:
+        await client.disconnect()
+
+
+async def run_bot_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None) -> None:
+    try:
+        from telegram import Update
+        from telegram.ext import Application, MessageHandler, filters
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("python-telegram-bot is not installed. Run: pip install python-telegram-bot") from exc
+
+    ids = {int(c) for c in s.telegram_chats if c.lstrip("-").isdigit()}
+    names = {c.lstrip("@").lower() for c in s.telegram_chats if not c.lstrip("-").isdigit()}
+
+    async def _receive(update: Update, context) -> None:
+        msg = update.effective_message
+        chat = update.effective_chat
+        if msg is None or chat is None:
+            return
+        if chat.id not in ids and (chat.username or "").lower() not in names:
+            logger.info("Ignoring message from chat %s (@%s)", chat.id, chat.username)
+            return
+        text = msg.text or msg.caption or ""
+        logger.info("Telegram message %s: %s", msg.message_id, text.replace("\n", " | ")[:200])
+        await on_message(text, f"{chat.id}:{msg.message_id}")
+
+    app = Application.builder().token(s.telegram_bot_token).build()
+    app.add_handler(MessageHandler(filters.ALL, _receive))
+    async with app:
+        me = await app.bot.get_me()
+        logger.info("Telegram bot @%s started; it must be an admin of the signal channel", me.username)
+        if set_notifier and s.alert_chat:
+            async def notify(text: str) -> None:
+                try:
+                    await app.bot.send_message(chat_id=_chat_ref(s.alert_chat), text=text)
+                except Exception:
+                    logger.warning("Could not send Telegram alert", exc_info=True)
+            set_notifier(notify)
+        elif set_notifier:
+            logger.warning("Bot mode: set TELEGRAM_ALERT_CHAT to receive alerts on Telegram")
+        await app.start()
+        await app.updater.start_polling(allowed_updates=["message", "channel_post"], drop_pending_updates=True)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await app.updater.stop()
+            await app.stop()
+
+
+async def run_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None) -> None:
+    if s.telegram_mode == "bot":
+        await run_bot_listener(s, on_message, set_notifier)
+    else:
+        await run_user_listener(s, on_message, set_notifier)

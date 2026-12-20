@@ -139,3 +139,16 @@ data/backtest_results/*.json
 config/.env
 .trading_cache/
 *.session
+
+# algobot: secrets, Telegram login, trade data (never commit)
+# .env.* also covers .env.example, which holds real credentials (bot_settings.example is the template)
+.env.*
+*.session
+*.session-journal
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+logs/
+trades*.json

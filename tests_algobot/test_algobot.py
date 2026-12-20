@@ -1,0 +1,664 @@
+"""Offline tests: a fake Kite client stands in for Zerodha. Run: python -m pytest tests_algobot -q"""
+
+import asyncio
+import datetime as dt
+from types import SimpleNamespace
+
+import pytest
+
+from algobot import brokers, instruments, store as store_mod, trade_manager as tm_mod
+from algobot.brokers import KiteBroker, PaperBroker
+from algobot.config import IST, load_settings
+from algobot.instruments import InstrumentResolver
+from algobot.signal_parser import parse_signal
+from algobot.db import Database, EventRepository, Reports, SignalRepository, TradeRepository
+from algobot.store import Status, TradeStore
+from algobot.trade_manager import TradeManager
+
+TODAY = dt.date(2026, 12, 21)  # a Monday
+
+
+# ----------------------------------------------------------------- parser
+@pytest.mark.parametrize("text,expected", [
+    ("Nifty 23500PE\nGood Above @ 180\nSl : 160", ("NIFTY", 23500, "PE", 180, 160)),
+    ("Nifty 23250CE\n\nGood Above @ 165\n\nSl : 145", ("NIFTY", 23250, "CE", 165, 145)),
+    ("NIFTY 23250 CE\ngood above@165\nSL:145", ("NIFTY", 23250, "CE", 165, 145)),
+    ("Small Qty !!\n\nNifty 23000PE\n\nGood Above @ 175\n\nSl - 155", ("NIFTY", 23000, "PE", 175, 155)),
+    ("nifty23500pe   buy above 180   sl 160", ("NIFTY", 23500, "PE", 180, 160)),
+    ("Sensex 81000 PE\nAbove 210\nStop loss: 190", ("SENSEX", 81000, "PE", 210, 190)),
+    ("Bank Nifty 51000CE Good Above @ 300 Sl : 270", ("BANKNIFTY", 51000, "CE", 300, 270)),
+    ("Nifty 23500PE\nSl : 160\nGood Above @ 180", ("NIFTY", 23500, "PE", 180, 160)),
+    ("NIFTY 25750 CE\nGood Above: 150 | SL: 130 | Target: 162", ("NIFTY", 25750, "CE", 150, 130)),
+])
+def test_parser_accepts(text, expected):
+    s = parse_signal(text)
+    assert s is not None
+    assert (s.underlying, s.strike, s.option_type, s.entry_trigger, s.stoploss) == expected
+
+
+def test_parser_target():
+    assert parse_signal("NIFTY 25750 CE\nGood Above: 150 | SL: 130 | Target: 162").target == 162
+    assert parse_signal("Nifty 25750CE Tgt 165 Good Above @ 150 Sl : 130").target == 165
+    assert parse_signal("Nifty 25750CE Good Above @ 150 Sl : 130").target is None
+    assert parse_signal("Nifty 25750CE Good Above @ 150 Sl : 130 Target 140").target is None  # below entry
+
+
+@pytest.mark.parametrize("text", [
+    "Good morning traders!", "Nifty 23500PE target hit 🎯", "Nifty 23500PE Good Above @ 180",
+    "Nifty 23500PE Good Above @ 160 Sl : 180",  # SL above entry -> invalid
+    "", None,
+])
+def test_parser_rejects(text):
+    assert parse_signal(text) is None
+
+
+# ----------------------------------------------------------------- fakes
+def row(name, strike, typ, expiry, exch="NFO", lot=75, sym=None):
+    return dict(name=name, strike=float(strike), instrument_type=typ, expiry=expiry, exchange=exch,
+                lot_size=lot, tick_size=0.05, instrument_token=1,
+                tradingsymbol=sym or f"{name}{expiry:%y%m%d}{strike}{typ}")
+
+
+class FakeKite:
+    VARIETY_REGULAR = "regular"; VALIDITY_DAY = "DAY"; ORDER_TYPE_LIMIT = "LIMIT"
+    TRANSACTION_TYPE_BUY = "BUY"; TRANSACTION_TYPE_SELL = "SELL"; GTT_TYPE_OCO = "two-leg"
+
+    def __init__(self):
+        self.ltp_value = 170.0
+        self.placed, self.gtts, self.cancelled = [], [], []
+        self.order_state = {}
+        self.net = {}            # tradingsymbol -> net qty
+        self.modified = []
+        self.gtt_state = {"status": "active", "orders": []}
+        self.instrument_rows = {
+            "NFO": [row("NIFTY", 23500, "PE", TODAY + dt.timedelta(days=8)),
+                    row("NIFTY", 23500, "PE", TODAY + dt.timedelta(days=1)),
+                    row("NIFTY", 23500, "PE", TODAY - dt.timedelta(days=6))],
+            "BFO": [row("SENSEX", 81000, "PE", TODAY + dt.timedelta(days=3), exch="BFO", lot=20)],
+        }
+
+    def profile(self): return {"user_id": "AB1234"}
+    def instruments(self, exchange): return self.instrument_rows.get(exchange, [])
+    def ltp(self, key): return {key: {"last_price": self.ltp_value}}
+
+    def place_order(self, **kw):
+        oid = str(len(self.placed) + 100)
+        self.placed.append(kw)
+        self.order_state[oid] = dict(order_id=oid, status="TRIGGER PENDING", filled_quantity=0,
+                                     average_price=0, tag=kw.get("tag"), status_message=None,
+                                     tradingsymbol=kw["tradingsymbol"], transaction_type=kw["transaction_type"])
+        return oid
+
+    def orders(self): return list(self.order_state.values())
+
+    def cancel_order(self, variety, order_id):
+        self.cancelled.append(order_id)
+        self.order_state[order_id]["status"] = "CANCELLED"
+
+    def place_gtt(self, **kw):
+        self.gtts.append(kw)
+        return {"trigger_id": 555}
+
+    def get_gtt(self, gid): return self.gtt_state
+
+    def modify_order(self, variety, order_id, price, order_type):
+        self.modified.append((order_id, price))
+        self.order_state[order_id]["price"] = price
+
+    def positions(self):
+        return {"net": [dict(tradingsymbol=k, exchange="NFO", product="NRML", quantity=v) for k, v in self.net.items()]}
+
+    # test helpers
+    def fill(self, oid, qty, price, status="COMPLETE"):
+        o = self.order_state[oid]
+        sym = o["tradingsymbol"]
+        sign = 1 if o["transaction_type"] == "BUY" else -1
+        self.net[sym] = self.net.get(sym, 0) + sign * (qty - o["filled_quantity"])
+        o.update(status=status, filled_quantity=qty, average_price=price)
+
+    def add_order(self, oid, status, qty=0, price=0, side="SELL", sym=None):
+        self.order_state[oid] = dict(order_id=oid, status=status, filled_quantity=0, average_price=0, tag=None,
+                                     status_message="price band", transaction_type=side,
+                                     tradingsymbol=sym or self.instrument_rows["NFO"][1]["tradingsymbol"])
+        if qty:
+            self.fill(oid, qty, price, status)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    holder = SimpleNamespace(now=dt.datetime.combine(TODAY, dt.time(10, 0), tzinfo=IST))
+    for mod in (tm_mod, store_mod, instruments, brokers):
+        monkeypatch.setattr(mod, "now_ist", lambda: holder.now)
+    return holder
+
+
+@pytest.fixture
+def settings(tmp_path, monkeypatch):
+    for k, v in dict(TRADE_MODE="live", TELEGRAM_CHANNEL_ID="@x", TELEGRAM_API_ID="1", TELEGRAM_API_HASH="h",
+                     KITE_API_KEY="k", KITE_ACCESS_TOKEN="t", LOTS_PER_TRADE="2", ORDER_PRODUCT="NRML",
+                     ENTRY_LIMIT_BUFFER="2", TARGET_POINTS="10", SL_LIMIT_BUFFER="2", ENTRY_CANCEL_TIME="15:15",
+                     STATE_FILE=str(tmp_path / "t.json"), LOG_FILE=str(tmp_path / "l.log"),
+                     DB_FILE=str(tmp_path / "bot.db"),
+                     PARTIAL_FILL_WAIT_SECONDS="60", ABOVE_TRIGGER_ACTION="skip").items():
+        monkeypatch.setenv(k, v)
+    s = load_settings(tmp_path / "missing.env")
+    assert s.validate() == []
+    return s
+
+
+def repos(settings):
+    """Every test runs on a real SQLite database file."""
+    db = Database(settings.db_file)
+    return dict(store=TradeRepository(db), signals=SignalRepository(db, settings.trade_mode),
+                events=EventRepository(db, settings.trade_mode))
+
+
+def make(settings, fake, broker=None):
+    if broker is None:
+        broker = KiteBroker.__new__(KiteBroker)
+        broker.kite = fake
+    if isinstance(broker, PaperBroker):
+        resolver = InstrumentResolver(broker.market.instruments) if broker.market else None
+    else:
+        resolver = InstrumentResolver(broker.instruments)
+    return TradeManager(settings, broker, resolver, **repos(settings))
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# ----------------------------------------------------------------- instruments
+def test_resolver_nearest_expiry_and_bfo(clock):
+    fake = FakeKite()
+    r = InstrumentResolver(fake.instruments)
+    inst = r.resolve("NIFTY", 23500, "PE")
+    assert inst.expiry == TODAY + dt.timedelta(days=1) and inst.exchange == "NFO"
+    sx = r.resolve("SENSEX", 81000, "PE")
+    assert sx.exchange == "BFO" and sx.lot_size == 20
+
+
+# ----------------------------------------------------------------- live flow
+def test_full_flow_entry_then_oco(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE\nGood Above @ 180\nSl : 160", 1))
+    assert trade.status == Status.ENTRY_PENDING
+    entry = fake.placed[0]
+    assert entry["order_type"] == "SL" and entry["trigger_price"] == 180 and entry["price"] == 182
+    assert entry["quantity"] == 150 and entry["exchange"] == "NFO" and entry["product"] == "NRML"
+
+    fake.fill(trade.entry_order_id, 150, 181.3)
+    fake.ltp_value = 182
+    run(mgr._check_entries())
+    gtt = fake.gtts[0]
+    assert gtt["trigger_type"] == "two-leg"
+    assert gtt["trigger_values"] == [159, 191.3]        # message SL 160 -> trigger 159
+    assert [o["price"] for o in gtt["orders"]] == [157, 191.3]   # sell limit 159 - 2
+    assert all(o["transaction_type"] == "SELL" and o["quantity"] == 150 for o in gtt["orders"])
+    assert mgr.store.trades[trade.id].status == Status.PROTECTED
+
+
+def test_price_already_above_trigger_skips(clock, settings):
+    fake = FakeKite(); fake.ltp_value = 185
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    assert trade.status == Status.SKIPPED and not fake.placed
+
+
+def test_price_above_entry_buys_at_market_user_example(clock, settings):
+    """Entry 165, SL 145, LTP 170 -> buy now; fill 171 -> SL unchanged, target 181."""
+    settings.above_trigger_action = "market"
+    fake = FakeKite(); fake.ltp_value = 170
+    fake.instrument_rows["NFO"].append(row("NIFTY", 23250, "CE", TODAY + dt.timedelta(days=1)))
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23250CE\n\nGood Above @ 165\n\nSl : 145"))
+    assert trade.status == Status.ENTRY_PENDING and trade.market_entry
+    entry = fake.placed[0]
+    assert entry["order_type"] == "LIMIT" and entry["price"] == 172 and "trigger_price" not in entry
+    fake.fill(trade.entry_order_id, 150, 171)
+    fake.ltp_value = 171.5
+    run(mgr._check_entries())
+    gtt = fake.gtts[0]
+    assert gtt["trigger_values"] == [144, 181]                    # SL rule unchanged, target = 171 + 10
+    assert [o["price"] for o in gtt["orders"]] == [142, 181]
+
+
+def test_market_entry_ignores_message_target(clock, settings):
+    settings.above_trigger_action = "market"
+    fake = FakeKite(); fake.ltp_value = 185
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 | SL 160 | Target 190"))
+    fake.fill(trade.entry_order_id, 150, 186)
+    fake.ltp_value = 186
+    run(mgr._check_entries())
+    assert fake.gtts[0]["trigger_values"][1] == 196
+
+
+def test_market_entry_not_filled_is_cancelled(clock, settings):
+    settings.above_trigger_action = "market"
+    fake = FakeKite(); fake.ltp_value = 185
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message(SIG.format(180)))
+    fake.order_state[trade.entry_order_id]["status"] = "OPEN"
+    clock.now += dt.timedelta(seconds=21)
+    run(mgr._check_entries())
+    assert fake.cancelled == [trade.entry_order_id]
+    run(mgr._check_entries())
+    assert mgr.store.trades[trade.id].status == Status.NO_FILL
+
+
+def test_market_entry_respects_max_points(clock, settings):
+    settings.above_trigger_action = "market"
+    settings.max_chase_points = 5
+    fake = FakeKite(); fake.ltp_value = 190
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message(SIG.format(180)))
+    assert trade.status == Status.SKIPPED and not fake.placed
+
+
+def test_default_above_trigger_is_market(monkeypatch, tmp_path):
+    monkeypatch.delenv("ABOVE_TRIGGER_ACTION", raising=False)
+    monkeypatch.delenv("MAX_CHASE_POINTS", raising=False)
+    s = load_settings(tmp_path / "none.env")
+    assert s.above_trigger_action == "market" and s.max_chase_points == 10
+
+
+@pytest.mark.parametrize("ltp,taken", [(177, False), (175.05, False), (175, True), (170, True)])
+def test_ignore_if_more_than_10_points_above_entry(clock, settings, ltp, taken):
+    """Entry 165: LTP 177 -> ignored, LTP 175 -> bought at market."""
+    settings.above_trigger_action = "market"
+    settings.max_chase_points = 10
+    fake = FakeKite(); fake.ltp_value = ltp
+    fake.instrument_rows["NFO"].append(row("NIFTY", 23250, "CE", TODAY + dt.timedelta(days=1)))
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23250CE\n\nGood Above @ 165\n\nSl : 145"))
+    if taken:
+        assert trade.status == Status.ENTRY_PENDING and fake.placed
+    else:
+        assert trade.status == Status.SKIPPED and "more than MAX_CHASE_POINTS 10" in trade.note and not fake.placed
+
+
+def test_duplicate_signal_ignored(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160", 1))
+    assert run(mgr.handle_message("Nifty 23500PE\nGood Above @ 180\nSL: 160", 2)) is None
+    assert len(fake.placed) == 1
+
+
+def test_rejected_entry_no_gtt(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    fake.order_state[trade.entry_order_id].update(status="REJECTED", status_message="Insufficient funds")
+    run(mgr._check_entries())
+    assert mgr.store.trades[trade.id].status == Status.NO_FILL and not fake.gtts
+
+
+def test_partial_fill_cancel_then_gtt_for_filled_qty(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    oid = trade.entry_order_id
+    fake.fill(oid, 75, 181, status="OPEN")
+    run(mgr._check_entries())                     # partial noted
+    clock.now += dt.timedelta(seconds=61)
+    run(mgr._check_entries())                     # waited too long -> cancel remainder
+    assert fake.cancelled == [oid]
+    fake.ltp_value = 183
+    run(mgr._check_entries())                     # now CANCELLED with 75 filled -> protect 75
+    assert fake.gtts[0]["orders"][0]["quantity"] == 75
+
+
+def test_cutoff_cancels_untriggered_entry(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    clock.now = clock.now.replace(hour=15, minute=15)
+    run(mgr._check_entries())
+    run(mgr._check_entries())
+    assert fake.cancelled == [trade.entry_order_id]
+    assert mgr.store.trades[trade.id].status == Status.NO_FILL and not fake.gtts
+
+
+def test_signal_after_cutoff_and_weekend_skipped(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    clock.now = clock.now.replace(hour=15, minute=20)
+    assert run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160", 1)).status == Status.SKIPPED
+    clock.now = dt.datetime.combine(TODAY - dt.timedelta(days=1), dt.time(11), tzinfo=IST)
+    assert run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160", 2)).status == Status.SKIPPED
+    assert not fake.placed
+
+
+def test_fill_below_sl_exits_immediately(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    fake.fill(trade.entry_order_id, 150, 181)
+    fake.ltp_value = 158
+    run(mgr._check_entries())
+    assert not fake.gtts
+    exit_order = fake.placed[-1]
+    assert exit_order["transaction_type"] == "SELL" and exit_order["price"] == 156
+    assert mgr.store.trades[trade.id].status == Status.EXITING
+    fake.fill(mgr.store.trades[trade.id].exit_order_id, 150, 157)
+    run(mgr._check_exits())
+    t = mgr.store.trades[trade.id]
+    assert t.status == Status.CLOSED and t.pnl == (157 - 181) * 150
+
+
+def test_place_order_timeout_recovered_by_tag(clock, settings):
+    fake = FakeKite()
+    real_place = fake.place_order
+
+    def flaky(**kw):
+        real_place(**kw)
+        raise TimeoutError("read timed out")
+    fake.place_order = flaky
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    assert trade.status == Status.ENTRY_PENDING and trade.entry_order_id == "100"
+
+
+# ----------------------------------------------------------------- paper
+def test_paper_with_live_prices(clock, settings):
+    settings.trade_mode = "paper"
+    fake = FakeKite(); fake.ltp_value = 175
+    market = KiteBroker.__new__(KiteBroker); market.kite = fake
+    paper = PaperBroker(market)
+    mgr = make(settings, fake, broker=paper)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    run(mgr._check_entries())
+    assert mgr.store.trades[trade.id].status == Status.ENTRY_PENDING   # not triggered yet
+    fake.ltp_value = 180.5
+    run(mgr._check_entries())
+    t = mgr.store.trades[trade.id]
+    assert t.status == Status.PROTECTED and t.avg_fill_price == 180.5 and t.target_price == 190.5
+    fake.ltp_value = 191
+    run(mgr._check_gtts())
+    assert mgr.store.trades[trade.id].status == Status.EXITING
+    run(mgr._check_exits())
+    t = mgr.store.trades[trade.id]
+    assert t.status == Status.CLOSED and t.pnl == round((190.5 - 180.5) * 150, 2)
+    assert not fake.placed and not fake.gtts   # nothing went to the real broker
+
+
+def test_offline_paper(clock, settings):
+    settings.trade_mode = "paper"
+    mgr = make(settings, None, broker=PaperBroker(None))
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    run(mgr._check_entries())
+    assert mgr.store.trades[trade.id].status == Status.PROTECTED
+
+
+def test_state_survives_restart(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160"))
+    reloaded = TradeRepository(Database(settings.db_file))
+    assert reloaded.trades[trade.id].entry_order_id == trade.entry_order_id
+
+
+def test_live_rejects_mis(settings):
+    settings.order_product = "MIS"
+    assert any("NRML" in p for p in settings.validate())
+
+
+# ----------------------------------------------------------------- new behaviour
+SIG = "Nifty 23500PE Good Above @ {} Sl : 160"
+
+
+def test_target_from_message_used_for_gtt(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 | SL: 160 | Target: 192"))
+    fake.fill(trade.entry_order_id, 150, 181)
+    fake.ltp_value = 182
+    run(mgr._check_entries())
+    assert fake.gtts[0]["trigger_values"] == [159, 192]
+
+
+def test_repeat_same_price_ignored(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    run(mgr.handle_message(SIG.format(180), 1))
+    assert run(mgr.handle_message(SIG.format(180), 2)) is None
+    assert len(fake.placed) == 1
+
+
+def test_new_price_replaces_pending_entry(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    first = run(mgr.handle_message(SIG.format(180), 1))
+    second = run(mgr.handle_message(SIG.format(185), 2))
+    assert fake.cancelled == [first.entry_order_id]
+    assert mgr.store.trades[first.id].status == Status.REPLACED
+    assert second.status == Status.ENTRY_PENDING and fake.placed[-1]["trigger_price"] == 185
+    assert len(fake.placed) == 2
+
+
+def test_new_price_after_fill_is_second_trade(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    first = run(mgr.handle_message(SIG.format(180), 1))
+    fake.fill(first.entry_order_id, 150, 181)
+    fake.ltp_value = 182
+    run(mgr._check_entries())
+    assert mgr.store.trades[first.id].status == Status.PROTECTED
+    second = run(mgr.handle_message(SIG.format(190), 2))
+    assert second.status == Status.ENTRY_PENDING and not fake.cancelled
+    assert mgr.store.trades[first.id].status == Status.PROTECTED
+
+
+def test_replace_when_old_filled_during_cancel(clock, settings, monkeypatch):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    first = run(mgr.handle_message(SIG.format(180), 1))
+
+    def cancel_but_already_filled(variety, order_id):
+        fake.cancelled.append(order_id)
+        fake.fill(order_id, 150, 181)
+    fake.cancel_order = cancel_but_already_filled
+    second = run(mgr.handle_message(SIG.format(185), 2))
+    assert mgr.store.trades[first.id].status == Status.PROTECTED   # filled one still gets its GTT
+    assert second.status == Status.ENTRY_PENDING
+
+
+def test_skip_when_kite_has_untracked_order(clock, settings):
+    fake = FakeKite()
+    fake.add_order("999", "TRIGGER PENDING", side="BUY")
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message(SIG.format(180)))
+    assert trade.status == Status.SKIPPED and "not placed by this bot" in trade.note and not fake.placed
+
+
+def test_skip_when_kite_has_untracked_position(clock, settings):
+    fake = FakeKite()
+    fake.net[fake.instrument_rows["NFO"][1]["tradingsymbol"]] = 75
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message(SIG.format(180)))
+    assert trade.status == Status.SKIPPED and not fake.placed
+
+
+def _protected(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message(SIG.format(180)))
+    fake.fill(trade.entry_order_id, 150, 181)
+    fake.ltp_value = 183
+    run(mgr._check_entries())
+    return fake, mgr, trade
+
+
+def test_gtt_trigger_closes_only_after_exit_fills_and_flat(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    fake.add_order("777", "OPEN")
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": None},
+                                                         {"result": {"order_result": {"order_id": "777"}}}]}
+    run(mgr._check_gtts())
+    t = mgr.store.trades[trade.id]
+    assert t.status == Status.EXITING and t.exit_order_id == "777"
+    run(mgr._check_exits())
+    assert mgr.store.trades[trade.id].status == Status.EXITING       # not filled yet
+    fake.fill("777", 150, 191)
+    run(mgr._check_exits())
+    t = mgr.store.trades[trade.id]
+    assert t.status == Status.CLOSED and t.exit_price == 191 and t.pnl == (191 - 181) * 150
+
+
+def test_exit_rejected_needs_review(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    fake.add_order("778", "REJECTED")
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "778"}}}]}
+    run(mgr._check_gtts())
+    run(mgr._check_exits())
+    assert mgr.store.trades[trade.id].status == Status.NEEDS_REVIEW
+
+
+def test_exit_not_filled_in_time_needs_review(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    fake.add_order("779", "OPEN")
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "779"}}}]}
+    run(mgr._check_gtts())
+    clock.now += dt.timedelta(seconds=61)
+    run(mgr._check_exits())
+    t = mgr.store.trades[trade.id]
+    assert t.status == Status.NEEDS_REVIEW and "EXIT MANUALLY" in t.note
+
+
+def test_sl_example_180(clock, settings):
+    fake = FakeKite(); fake.ltp_value = 190
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Nifty 23500PE Good Above @ 200 Sl : 180"))
+    fake.fill(trade.entry_order_id, 150, 200)
+    fake.ltp_value = 201
+    run(mgr._check_entries())
+    gtt = fake.gtts[0]
+    assert gtt["trigger_values"][0] == 179 and gtt["orders"][0]["price"] == 177
+
+
+def test_exit_chase_moves_limit_then_closes(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    fake.add_order("780", "OPEN")
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "780"}}}]}
+    run(mgr._check_gtts())
+    run(mgr._check_exits())
+    assert fake.modified == []                         # waits EXIT_CHASE_AFTER_SECONDS first
+    fake.ltp_value = 150.3
+    clock.now += dt.timedelta(seconds=5)
+    run(mgr._check_exits())
+    assert fake.modified == [("780", 149.3)]           # LTP - 1
+    clock.now += dt.timedelta(seconds=1)
+    run(mgr._check_exits())
+    assert len(fake.modified) == 1                     # waits EXIT_CHASE_INTERVAL_SECONDS
+    fake.ltp_value = 147
+    clock.now += dt.timedelta(seconds=3)
+    run(mgr._check_exits())
+    assert fake.modified[-1] == ("780", 146)
+    fake.fill("780", 150, 146.2)
+    run(mgr._check_exits())
+    t = mgr.store.trades[trade.id]
+    assert t.status == Status.CLOSED and t.exit_price == 146.2
+
+
+def test_exit_chase_gives_up_after_max_tries(clock, settings):
+    settings.exit_chase_max_tries = 2
+    fake, mgr, trade = _protected(clock, settings)
+    fake.add_order("781", "OPEN")
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "781"}}}]}
+    run(mgr._check_gtts())
+    for _ in range(4):
+        clock.now += dt.timedelta(seconds=5)
+        run(mgr._check_exits())
+    assert len(fake.modified) == 2
+    assert mgr.store.trades[trade.id].status == Status.NEEDS_REVIEW
+
+
+def test_alerts_sent(clock, settings):
+    sent = []
+
+    async def notifier(text):
+        sent.append(text)
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    mgr.notifier = notifier
+
+    async def scenario():
+        trade = await mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160")
+        fake.fill(trade.entry_order_id, 150, 181)
+        fake.ltp_value = 183
+        await mgr._check_entries()
+        await asyncio.sleep(0)
+    run(scenario())
+    assert any("ENTRY_PENDING" in m for m in sent)
+    assert any("PROTECTED" in m and "SL 159" in m and "target 191" in m for m in sent)
+
+
+def test_default_entry_buffer_is_one(monkeypatch, tmp_path):
+    monkeypatch.delenv("ENTRY_LIMIT_BUFFER", raising=False)
+    assert load_settings(tmp_path / "none.env").entry_limit_buffer == 1.0
+
+
+# ----------------------------------------------------------------- database
+def test_same_telegram_message_never_traded_twice_even_after_restart(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    run(mgr.handle_message(SIG.format(180), "-100123:55"))
+    mgr2 = make(settings, fake)                      # "restart": new manager, same database file
+    assert run(mgr2.handle_message(SIG.format(180), "-100123:55")) is None
+    assert len(fake.placed) == 1
+
+
+def test_signal_decisions_recorded(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    run(mgr.handle_message("Good morning everyone", "c:1"))
+    t1 = run(mgr.handle_message(SIG.format(180), "c:2"))
+    run(mgr.handle_message(SIG.format(180), "c:3"))          # repeat
+    run(mgr.handle_message(SIG.format(185), "c:4"))          # replaces pending 180
+    fake.ltp_value = 200
+    run(mgr.handle_message("Nifty 23500PE Good Above @ 186 Sl : 166", "c:5"))   # 14 pts above -> skipped
+    rows = {r["message_ref"]: r for r in mgr.signals.db.query("SELECT * FROM signals")}
+    assert rows["c:1"]["decision"] == "NOT_A_SIGNAL" and rows["c:1"]["parsed_ok"] == 0
+    assert rows["c:2"]["decision"] == "TRADED" and rows["c:2"]["trade_id"] == t1.id
+    assert rows["c:2"]["entry"] == 180 and rows["c:2"]["stoploss"] == 160
+    assert rows["c:3"]["decision"] == "REPEAT_IGNORED"
+    assert rows["c:4"]["decision"] == "TRADED" and "replaced pending entry 180" in rows["c:4"]["decision_reason"]
+    assert rows["c:5"]["decision"] == "SKIPPED" and "MAX_CHASE_POINTS" in rows["c:5"]["decision_reason"]
+
+
+def test_trade_timeline_and_report(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    fake.add_order("790", "OPEN")
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "790"}}}]}
+    run(mgr._check_gtts())
+    fake.fill("790", 150, 191)
+    run(mgr._check_exits())
+    events = [e["event"] for e in mgr.events.for_trade(trade.id)]
+    for expected in ("TRADE_CREATED", "ORDER_PLACED", "STATUS_ENTRY_PENDING", "ENTRY_FILLED", "GTT_PLACED",
+                     "STATUS_PROTECTED", "EXIT_STARTED", "EXIT_FILLED", "STATUS_CLOSED"):
+        assert expected in events, expected
+    t = TradeRepository(Database(settings.db_file)).get(trade.id)
+    assert t.status == Status.CLOSED and t.exit_reason == "TARGET" and t.pnl == 1500 and t.pnl_points == 10
+    assert t.ltp_at_signal == 170 and t.target_source == "fill+10" and t.filled_at and t.exited_at
+    report = Reports(mgr.store.db, "live").text(30)
+    assert "TOTAL" in report and "1500" in report and "TARGET" in report
+
+
+def test_import_old_json(clock, settings):
+    old = TradeStore(settings.state_file)
+    mgr = TradeManager(settings, PaperBroker(None), None, old)
+    run(mgr.handle_message(SIG.format(180), 9))
+    assert settings.state_file.exists()
+    repo = TradeRepository(Database(settings.db_file))
+    assert repo.import_json(settings.state_file) == 1
+    repo2 = TradeRepository(Database(settings.db_file))
+    assert len(repo2.trades) == 1 and not settings.state_file.exists()
+
+
+def test_new_trade_fields_become_columns(tmp_path):
+    db = Database(tmp_path / "x.db")
+    cols = {r["name"] for r in db.query("PRAGMA table_info(trades)")}
+    assert {"id", "status", "pnl", "exit_chase_count", "market_entry", "ltp_at_signal"} <= cols

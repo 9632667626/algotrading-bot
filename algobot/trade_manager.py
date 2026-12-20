@@ -1,0 +1,706 @@
+"""The trade lifecycle from the spec:
+
+signal -> checks (repeat/updated signal, market hours, Kite already has an order/position,
+          price already above trigger)
+       -> BUY SL-limit entry (trigger = signal price, limit = trigger + buffer)
+       -> watch fills -> cancel at cutoff / after a long partial fill
+       -> SELL two-leg OCO GTT for the FILLED qty: SL from signal,
+          target = signal target, or avg fill + N points if the message has none
+       -> watch GTT -> when it triggers, watch the exit order until it fills and the
+          position is flat, then mark the trade CLOSED.
+
+Repeat signals for the same strike/type:
+  * same entry price as a running trade   -> ignored (repost)
+  * new price, earlier entry still pending -> old entry cancelled, new one placed
+  * new price, earlier trade already filled -> taken as a second trade
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import logging
+import uuid
+
+from .brokers import TERMINAL, PaperBroker
+from .config import EXCHANGE_FOR_DEFAULT_TICK, Settings, now_ist
+from .instruments import EXCHANGE_FOR, Instrument, InstrumentResolver
+from .signal_parser import parse_signal
+from .store import Status, Trade
+
+logger = logging.getLogger(__name__)
+
+GTT_CHECK_EVERY_SECONDS = 15
+REPLACE_CANCEL_WAIT_SECONDS = 10
+
+
+class TradeManager:
+    def __init__(self, settings: Settings, broker, resolver: InstrumentResolver | None, store,
+                 signals=None, events=None):
+        """store: TradeRepository (SQLite) or the JSON TradeStore.
+        signals / events: SignalRepository / EventRepository, optional (None = not recorded)."""
+        self.s = settings
+        self.broker = broker
+        self.resolver = resolver
+        self.store = store
+        self.signals = signals
+        self.events = events
+        self._seen_messages: set = set()
+        self._tasks: set[asyncio.Task] = set()
+        self._monitor_task: asyncio.Task | None = None
+        self._stopping = False
+        self._signal_lock = asyncio.Lock()
+        self._last_gtt_check = 0.0
+        # Set by the Telegram listener once logged in: async fn(text) that sends you a message.
+        self.notifier = None
+
+    # ------------------------------------------------------------------ helpers
+    @property
+    def _offline_paper(self) -> bool:
+        return isinstance(self.broker, PaperBroker) and not self.broker.has_prices
+
+    def _mine(self, trade: Trade) -> bool:
+        return trade.mode == self.s.trade_mode
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    ALERT_STATUSES = {Status.ENTRY_PENDING, Status.PROTECTED, Status.CLOSED, Status.NEEDS_REVIEW,
+                      Status.REPLACED, Status.SKIPPED, Status.NO_FILL, Status.EXITING}
+
+    def _finish(self, trade: Trade, status: str, note: str | None = None, level=logging.INFO) -> None:
+        trade.status = status
+        if note:
+            trade.note = note
+        self.store.save(trade)
+        logger.log(level, "[%s] %s %s -> %s%s", trade.id, trade.signal_key, trade.tradingsymbol or "",
+                   status, f" | {note}" if note else "")
+        self._event(f"STATUS_{status}", trade, note=note)
+        if status in self.ALERT_STATUSES:
+            self._alert(trade, status, note)
+
+    def _event(self, event: str, trade: Trade | None = None, **details) -> None:
+        if self.events is None:
+            return
+        self.events.log(event, trade_id=trade.id if trade else None,
+                        signal_id=trade.signal_id if trade else None,
+                        **{k: v for k, v in details.items() if v is not None})
+
+    def _alert(self, trade: Trade, status: str, note: str | None) -> None:
+        if not (self.notifier and self.s.alerts_enabled):
+            return
+        icon = {"NEEDS_REVIEW": "🚨 ACTION NEEDED", "CLOSED": "✅", "PROTECTED": "🛡", "ENTRY_PENDING": "⏳",
+                "EXITING": "↩️", "SKIPPED": "⏭", "NO_FILL": "✖️", "REPLACED": "🔁"}.get(status, "")
+        parts = [f"{icon} [{self.s.trade_mode.upper()}] {trade.tradingsymbol or trade.signal_key}: {status}"]
+        if status == Status.ENTRY_PENDING:
+            parts.append(f"BUY {trade.quantity} {trade.entry_order_type} trigger {trade.entry_trigger} limit {trade.entry_limit}")
+        if status == Status.PROTECTED:
+            parts.append(f"filled {trade.filled_quantity} @ {trade.avg_fill_price} | SL {trade.sl_trigger} | target {trade.target_price}")
+        if status == Status.CLOSED and trade.pnl is not None:
+            parts.append(f"exit @ {trade.exit_price} | P&L {trade.pnl}")
+        if note:
+            parts.append(note)
+        text = "\n".join(parts)
+
+        async def send():
+            await self.notifier(text)
+            self._event("ALERT_SENT", trade, text=text)
+        try:
+            task = asyncio.get_running_loop().create_task(send())
+        except RuntimeError:
+            return
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _instrument(self, trade: Trade) -> Instrument:
+        return Instrument(
+            tradingsymbol=trade.tradingsymbol, exchange=trade.exchange, lot_size=trade.lot_size or 1,
+            tick_size=trade.tick_size or 0.05, expiry=now_ist().date(),
+        )
+
+    # ------------------------------------------------------------------ lifecycle
+    async def start(self) -> None:
+        self._resume()
+        self._monitor_task = asyncio.create_task(self._monitor_loop())
+
+    async def stop(self) -> None:
+        """Cancel entries that are still waiting so nothing fills while the bot is off."""
+        self._stopping = True
+        for task in list(self._tasks):
+            task.cancel()
+        if self._monitor_task:
+            self._monitor_task.cancel()
+        pending = [t for t in self.store.active() if self._mine(t) and t.status == Status.ENTRY_PENDING]
+        if not pending:
+            return
+        logger.warning("Shutting down: cancelling %d pending entry order(s)", len(pending))
+        for trade in pending:
+            try:
+                await asyncio.to_thread(self.broker.cancel_order, trade.entry_order_id)
+            except Exception:
+                logger.warning("[%s] cancel on shutdown failed", trade.id, exc_info=True)
+        await asyncio.sleep(2)
+        # Anything that filled before the cancel still gets its GTT.
+        try:
+            await self._check_entries(force_final=True)
+        except Exception:
+            logger.exception("Final fill check failed - CHECK KITE POSITIONS MANUALLY")
+
+    def _resume(self) -> None:
+        for trade in self.store.active():
+            if not self._mine(trade):
+                continue
+            if trade.status == Status.PROTECTING:
+                self._finish(trade, Status.NEEDS_REVIEW,
+                             "bot stopped while placing the exit GTT - check Kite GTTs/positions", logging.CRITICAL)
+            elif isinstance(self.broker, PaperBroker) and trade.status in (Status.ENTRY_PENDING, Status.PROTECTED,
+                                                                          Status.EXITING):
+                self._finish(trade, Status.NO_FILL if trade.status == Status.ENTRY_PENDING else Status.CLOSED,
+                             "paper trade ended by restart")
+            elif trade.status == Status.QUEUED:
+                if self.s.outside_hours_action == "queue" and trade.created_at[:10] == now_ist().date().isoformat():
+                    self._spawn(self._wait_and_enter(trade))
+                else:
+                    self._finish(trade, Status.SKIPPED, "queued signal from an earlier session")
+            else:
+                logger.info("[%s] Resuming %s (%s)", trade.id, trade.signal_key, trade.status)
+
+    # ------------------------------------------------------------------ signals
+    async def handle_message(self, text: str, message_id=None) -> Trade | None:
+        message_ref = None if message_id is None else str(message_id)
+        if message_ref is not None:
+            if message_ref in self._seen_messages:
+                return None
+            self._seen_messages.add(message_ref)
+
+        # Record the message BEFORE doing anything with it. The database refuses the same
+        # Telegram message twice, so a replay after a restart can never create a second trade.
+        signal_id = None
+        if self.signals is not None:
+            signal_id = self.signals.record_received(text, message_ref)
+            if signal_id is None:
+                logger.warning("Telegram message %s was already processed earlier; ignored", message_ref)
+                return None
+
+        signal = parse_signal(text)
+        if signal is None:
+            logger.info("Ignored message (not a signal): %r", (text or "")[:120])
+            self._decide(signal_id, "NOT_A_SIGNAL")
+            return None
+        if self.signals is not None:
+            self.signals.record_parsed(signal_id, signal)
+        logger.info("Signal: %s entry>%s SL %s target %s", signal.key, signal.entry_trigger, signal.stoploss,
+                    signal.target if signal.target else f"fill+{self.s.target_points:g}")
+
+        async with self._signal_lock:  # one signal at a time through the checks
+            context = None
+            if not self.s.allow_duplicate_signals:
+                running = self.store.active_for_key(signal.key, self.s.trade_mode)
+                same = [t for t in running if abs(t.entry_trigger - signal.entry_trigger) < 1e-6]
+                if same:
+                    logger.warning("Repeat signal %s @ %s ignored - trade %s is already %s",
+                                   signal.key, signal.entry_trigger, same[0].id, same[0].status)
+                    self._decide(signal_id, "REPEAT_IGNORED",
+                                 f"same entry as trade {same[0].id} ({same[0].status})", same[0].id)
+                    return None
+                for old in [t for t in running if t.status in (Status.QUEUED, Status.ENTRY_PENDING)]:
+                    if not await self._replace_pending(old, signal.entry_trigger):
+                        logger.error("Could not confirm that pending entry %s (%s @ %s) was cancelled; "
+                                     "new signal @ %s NOT placed to avoid a double position",
+                                     old.entry_order_id, old.signal_key, old.entry_trigger, signal.entry_trigger)
+                        self._decide(signal_id, "REPLACE_FAILED",
+                                     f"could not confirm cancel of pending entry {old.entry_order_id}", old.id)
+                        return None
+                    context = f"replaced pending entry {old.entry_trigger} (trade {old.id})"
+                if [t for t in running if t.status in Status.IN_POSITION]:
+                    logger.info("Signal %s @ %s has a new entry price while an earlier trade is open; "
+                                "taking it as a separate trade", signal.key, signal.entry_trigger)
+                    context = "second trade on this strike (earlier trade still open)"
+
+            trade = Trade(
+                id=uuid.uuid4().hex[:12], signal_key=signal.key, underlying=signal.underlying,
+                strike=signal.strike, option_type=signal.option_type, entry_trigger=signal.entry_trigger,
+                stoploss=signal.stoploss, signal_target=signal.target, mode=self.s.trade_mode,
+                telegram_message_id=message_ref, signal_id=signal_id,
+            )
+            self.store.save(trade)
+            self._event("TRADE_CREATED", trade, context=context, raw_text=text)
+
+            now = now_ist()
+            if now.weekday() >= 5:
+                self._finish(trade, Status.SKIPPED, "weekend")
+            elif now.time() >= self.s.entry_cancel_time:
+                self._finish(trade, Status.SKIPPED, f"after entry cutoff {self.s.entry_cancel_time:%H:%M}")
+            elif now.time() < self.s.market_open:
+                if self.s.outside_hours_action == "queue":
+                    logger.info("[%s] Market not open; queued until %s", trade.id, self.s.market_open)
+                    self._spawn(self._wait_and_enter(trade))
+                else:
+                    self._finish(trade, Status.SKIPPED, "before market open")
+            else:
+                await self._enter(trade)
+            self._decide_for_trade(trade, context)
+            return trade
+
+    def _decide(self, signal_id, decision: str, reason: str | None = None, trade_id: str | None = None) -> None:
+        if self.signals is None:
+            return
+        try:
+            self.signals.record_decision(signal_id, decision, reason, trade_id)
+        except Exception:
+            logger.warning("Could not record signal decision", exc_info=True)
+
+    def _decide_for_trade(self, trade: Trade, context: str | None = None) -> None:
+        if trade.status == Status.SKIPPED:
+            self._decide(trade.signal_id, "SKIPPED", trade.note, trade.id)
+        elif trade.status == Status.QUEUED:
+            self._decide(trade.signal_id, "QUEUED", "waiting for market open", trade.id)
+        elif trade.status == Status.NO_FILL:
+            self._decide(trade.signal_id, "ORDER_FAILED", trade.note, trade.id)
+        else:
+            how = "market entry" if trade.market_entry else "entry at trigger"
+            self._decide(trade.signal_id, "TRADED", f"{how}" + (f"; {context}" if context else ""), trade.id)
+
+    async def _wait_and_enter(self, trade: Trade) -> None:
+        open_at = dt.datetime.combine(now_ist().date(), self.s.market_open, tzinfo=now_ist().tzinfo)
+        delay = (open_at - now_ist()).total_seconds()
+        if delay > 0:
+            await asyncio.sleep(delay + 1)
+        async with self._signal_lock:
+            if trade.status == Status.QUEUED:  # may have been replaced while waiting
+                await self._enter(trade)
+                self._decide_for_trade(trade)
+
+    async def _replace_pending(self, old: Trade, new_price: float) -> bool:
+        """Cancel a not-yet-filled entry because a new price came for the same strike.
+
+        Returns True when it is safe to place the new entry: the old one is cancelled
+        with nothing filled, or it filled in the meantime (then it gets its own GTT and
+        the new signal becomes a second trade). Returns False if the state is unknown.
+        """
+        if old.status == Status.QUEUED:
+            self._finish(old, Status.REPLACED, f"new entry {new_price} received before market open")
+            return True
+
+        logger.info("[%s] New price %s for %s: cancelling pending entry %s @ %s", old.id, new_price,
+                    old.signal_key, old.entry_order_id, old.entry_trigger)
+        try:
+            await asyncio.to_thread(self.broker.cancel_order, old.entry_order_id)
+        except Exception:
+            logger.warning("[%s] cancel request failed; checking order state", old.id, exc_info=True)
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + REPLACE_CANCEL_WAIT_SECONDS
+        while True:
+            try:
+                orders = {str(o["order_id"]): o for o in await asyncio.to_thread(self.broker.orders)}
+                order = orders.get(str(old.entry_order_id))
+            except Exception:
+                order = None
+            if order is not None:
+                status = str(order.get("status", "")).upper()
+                filled = int(order.get("filled_quantity") or 0)
+                if status in TERMINAL:
+                    if filled > 0:
+                        logger.info("[%s] Old entry filled %s before the cancel; protecting it", old.id, filled)
+                        await self._protect(old, filled, float(order.get("average_price") or 0))
+                    else:
+                        self._finish(old, Status.REPLACED, f"replaced by new entry {new_price}")
+                    return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(1)
+
+    async def _untracked_kite_exposure(self, inst: Instrument) -> str | None:
+        """Live only: refuse to enter if Kite already has an open BUY order or a position in this
+        option that this bot is not tracking (manual trade, old bot, second PC, deleted state file)."""
+        if isinstance(self.broker, PaperBroker):
+            return None
+        mine = [t for t in self.store.trades.values() if t.mode == self.s.trade_mode]
+        known_ids = {str(i) for t in mine for i in (t.entry_order_id, t.exit_order_id) if i}
+        orders = await asyncio.to_thread(self.broker.orders)
+        for o in orders:
+            if (o.get("tradingsymbol") == inst.tradingsymbol and str(o.get("transaction_type")).upper() == "BUY"
+                    and str(o.get("status", "")).upper() not in TERMINAL and str(o.get("order_id")) not in known_ids):
+                return f"Kite already has an open BUY order {o.get('order_id')} for {inst.tradingsymbol} not placed by this bot"
+        net = sum(int(p.get("quantity") or 0) for p in await asyncio.to_thread(self.broker.positions)
+                  if p.get("tradingsymbol") == inst.tradingsymbol and p.get("exchange") == inst.exchange)
+        tracked = sum(t.filled_quantity for t in mine
+                      if t.tradingsymbol == inst.tradingsymbol and t.status in Status.IN_POSITION)
+        if net > tracked:
+            return f"Kite shows {net} qty of {inst.tradingsymbol} but this bot only tracks {tracked}"
+        return None
+
+    async def _enter(self, trade: Trade) -> None:
+        # 1. Instrument
+        try:
+            if self._offline_paper:
+                inst = Instrument(
+                    tradingsymbol=trade.signal_key, exchange=EXCHANGE_FOR[trade.underlying], lot_size=1,
+                    tick_size=EXCHANGE_FOR_DEFAULT_TICK, expiry=now_ist().date(),
+                )
+            else:
+                inst = await asyncio.to_thread(self.resolver.resolve, trade.underlying, trade.strike, trade.option_type)
+        except Exception as exc:
+            self._finish(trade, Status.SKIPPED, f"instrument lookup failed: {exc}", logging.ERROR)
+            return
+
+        quantity = self.s.lots_per_trade * inst.lot_size
+        trade.tradingsymbol, trade.exchange = inst.tradingsymbol, inst.exchange
+        trade.lot_size, trade.tick_size, trade.quantity = inst.lot_size, inst.tick_size, quantity
+        trade.expiry = inst.expiry.isoformat() if inst.expiry else None
+        if self.s.max_qty_per_order and quantity > self.s.max_qty_per_order:
+            self._finish(trade, Status.SKIPPED,
+                         f"quantity {quantity} is above MAX_QTY_PER_ORDER {self.s.max_qty_per_order}", logging.ERROR)
+            return
+
+        try:
+            problem = await self._untracked_kite_exposure(inst)
+        except Exception as exc:
+            problem = f"could not check existing Kite orders/positions: {exc}"
+        if problem:
+            self._finish(trade, Status.SKIPPED, problem, logging.ERROR)
+            return
+
+        # 2. Is the price already above the trigger?
+        trigger = inst.round_nearest(trade.entry_trigger)
+        ltp = None
+        if not self._offline_paper:
+            try:
+                ltp = await asyncio.to_thread(self.broker.ltp, inst)
+            except Exception as exc:
+                self._finish(trade, Status.SKIPPED, f"could not read LTP: {exc}", logging.ERROR)
+                return
+        trade.ltp_at_signal = ltp
+
+        if ltp is not None and ltp >= trigger:
+            too_far = self.s.max_chase_points > 0 and ltp - trigger > self.s.max_chase_points
+            if self.s.above_trigger_action == "market" and not too_far:
+                # "Market" entry as a marketable LIMIT (LTP + buffer): fills at the best available
+                # price like a market order, but can never fill far above the LTP in a thin option.
+                order_type, trigger_price = "LIMIT", None
+                limit = inst.round_up(ltp + self.s.market_entry_buffer)
+                trade.market_entry = True
+                logger.info("[%s] LTP %s already above entry %s -> buying at market (LIMIT %s); "
+                            "SL stays %s, target = fill + %g", trade.id, ltp, trigger, limit, trade.stoploss,
+                            self.s.target_points)
+            else:
+                reason = (f"{ltp - trigger:g} points above, more than MAX_CHASE_POINTS {self.s.max_chase_points:g}"
+                          if too_far else "ABOVE_TRIGGER_ACTION=skip")
+                self._finish(trade, Status.SKIPPED, f"LTP {ltp} already above entry {trigger} ({reason})")
+                return
+        else:
+            order_type, trigger_price = "SL", trigger
+            limit = inst.round_up(trigger + self.s.entry_limit_buffer)
+
+        # 3. Place the entry
+        trade.entry_order_type, trade.entry_limit = order_type, limit
+        trade.entry_placed_at = now_ist().isoformat(timespec="seconds")
+        logger.info("[%s] Entry: BUY %s %s qty=%s (%d lot x %d) trigger=%s limit=%s product=%s LTP=%s",
+                    trade.id, order_type, inst.key, quantity, self.s.lots_per_trade, inst.lot_size,
+                    trigger_price, limit, self.s.order_product, ltp)
+        try:
+            order_id = await asyncio.to_thread(
+                self.broker.place_entry, inst, quantity, self.s.order_product, order_type, limit,
+                trigger_price, trade.id,
+            )
+        except Exception as exc:
+            # A timeout can still mean Kite accepted the order: look for it by our tag.
+            order_id = await self._find_order_by_tag(trade.id)
+            if order_id is None:
+                self._finish(trade, Status.NO_FILL, f"entry order rejected/failed: {exc}", logging.ERROR)
+                return
+            logger.warning("[%s] place_order raised (%s) but order %s exists; tracking it", trade.id, exc, order_id)
+
+        trade.entry_order_id = order_id
+        self._event("ORDER_PLACED", trade, order_id=order_id, side="BUY", order_type=order_type,
+                    trigger_price=trigger_price, price=limit, quantity=quantity, product=self.s.order_product,
+                    tradingsymbol=inst.tradingsymbol, exchange=inst.exchange, ltp=ltp)
+        self._finish(trade, Status.ENTRY_PENDING, None)
+        logger.info("[%s] Entry order id %s", trade.id, order_id)
+
+    async def _find_order_by_tag(self, tag: str) -> str | None:
+        try:
+            orders = await asyncio.to_thread(self.broker.orders)
+        except Exception:
+            return None
+        for order in orders:
+            if order.get("tag") == tag:
+                return str(order["order_id"])
+        return None
+
+    # ------------------------------------------------------------------ monitoring
+    async def _monitor_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        while not self._stopping:
+            try:
+                await self._check_entries()
+                await self._check_exits()
+                if loop.time() - self._last_gtt_check >= GTT_CHECK_EVERY_SECONDS:
+                    self._last_gtt_check = loop.time()
+                    await self._check_gtts()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Monitor loop error (will retry)")
+            await asyncio.sleep(self.s.poll_interval_seconds)
+
+    async def _check_entries(self, force_final: bool = False) -> None:
+        pending = [t for t in self.store.active() if self._mine(t) and t.status == Status.ENTRY_PENDING]
+        if not pending:
+            return
+        orders = {str(o["order_id"]): o for o in await asyncio.to_thread(self.broker.orders)}
+        now = now_ist()
+
+        for trade in pending:
+            order = orders.get(str(trade.entry_order_id))
+            if order is None:
+                continue
+            status = str(order.get("status", "")).upper()
+            filled = int(order.get("filled_quantity") or 0)
+            avg = float(order.get("average_price") or 0)
+
+            if status == "COMPLETE":
+                await self._protect(trade, filled, avg)
+                continue
+            if status in TERMINAL:  # CANCELLED / REJECTED
+                if filled > 0:
+                    await self._protect(trade, filled, avg)
+                else:
+                    self._finish(trade, Status.NO_FILL,
+                                 f"entry {status.lower()}: {order.get('status_message') or 'no reason given'}")
+                continue
+            if force_final:
+                if filled > 0:
+                    logger.critical("[%s] %s still open with %s filled at shutdown - CHECK KITE", trade.id,
+                                    trade.entry_order_id, filled)
+                continue
+
+            # Still open / trigger pending
+            cancel_reason = None
+            placed = dt.datetime.fromisoformat(trade.entry_placed_at) if trade.entry_placed_at else now
+            if now.time() >= self.s.entry_cancel_time:
+                cancel_reason = f"entry cutoff {self.s.entry_cancel_time:%H:%M}"
+            elif trade.market_entry and (now - placed).total_seconds() >= self.s.market_entry_timeout_seconds:
+                cancel_reason = (f"market entry not filled within {self.s.market_entry_timeout_seconds}s "
+                                 f"(price ran above limit {trade.entry_limit})")
+            elif filled > 0:
+                if trade.first_partial_at is None:
+                    trade.first_partial_at = now.isoformat(timespec="seconds")
+                    self.store.save(trade)
+                    logger.info("[%s] Partial fill %s/%s @ %s", trade.id, filled, trade.quantity, avg)
+                    self._event("PARTIAL_FILL", trade, filled=filled, quantity=trade.quantity, avg_price=avg)
+                elif (now - dt.datetime.fromisoformat(trade.first_partial_at)).total_seconds() >= self.s.partial_fill_wait_seconds:
+                    cancel_reason = f"partial fill {filled}/{trade.quantity} for {self.s.partial_fill_wait_seconds}s"
+
+            if cancel_reason and trade.note != "cancel requested":
+                logger.info("[%s] Cancelling entry %s (%s)", trade.id, trade.entry_order_id, cancel_reason)
+                trade.note = "cancel requested"
+                self._event("CANCEL_REQUESTED", trade, order_id=trade.entry_order_id, reason=cancel_reason)
+                self.store.save(trade)
+                try:
+                    await asyncio.to_thread(self.broker.cancel_order, trade.entry_order_id)
+                except Exception:
+                    logger.warning("[%s] cancel failed; will re-check order state", trade.id, exc_info=True)
+                    trade.note = None
+
+    async def _protect(self, trade: Trade, filled: int, avg: float) -> None:
+        trade.filled_quantity, trade.avg_fill_price = filled, avg
+        trade.filled_at = now_ist().isoformat(timespec="seconds")
+        self._event("ENTRY_FILLED", trade, order_id=trade.entry_order_id, filled=filled, avg_price=avg)
+        if avg <= 0:
+            self._finish(trade, Status.NEEDS_REVIEW, f"filled {filled} but no average price - ADD SL/TARGET MANUALLY",
+                         logging.CRITICAL)
+            return
+        self._finish(trade, Status.PROTECTING, None)
+        inst = self._instrument(trade)
+
+        if trade.signal_target and not trade.market_entry:
+            # A message target is relative to the planned entry; after a market entry above
+            # that price the target is always fill + TARGET_POINTS.
+            target = inst.round_up(trade.signal_target)
+            trade.target_source = "message"
+        else:
+            target = inst.round_up(avg + self.s.target_points)
+            trade.target_source = f"fill+{self.s.target_points:g}"
+        # e.g. message SL 180 -> trigger 179 (SL_TRIGGER_OFFSET=1) -> sell limit 177 (SL_LIMIT_BUFFER=2)
+        sl_trigger = inst.round_down(trade.stoploss - self.s.sl_trigger_offset)
+        sl_limit = max(inst.tick_size, inst.round_down(sl_trigger - self.s.sl_limit_buffer))
+        trade.target_price = target
+        trade.sl_trigger = sl_trigger
+        logger.info("[%s] Filled %s @ %s -> OCO: SL %s (limit %s) / target %s", trade.id, filled, avg,
+                    sl_trigger, sl_limit, target)
+
+        try:
+            ltp = avg if self._offline_paper else await asyncio.to_thread(self.broker.ltp, inst)
+        except Exception:
+            ltp = avg
+            logger.warning("[%s] LTP unavailable; using fill price %s for the GTT", trade.id, avg)
+
+        try:
+            if ltp <= sl_trigger:
+                price = max(inst.tick_size, inst.round_down(ltp - self.s.sl_limit_buffer))
+                oid = await asyncio.to_thread(self.broker.place_exit_now, inst, filled, self.s.order_product, price, trade.id)
+                self._start_exit(trade, oid, f"LTP {ltp} already at/below SL at fill; exit LIMIT @ {price}")
+            elif ltp >= target:
+                oid = await asyncio.to_thread(self.broker.place_exit_now, inst, filled, self.s.order_product, target, trade.id)
+                self._start_exit(trade, oid, f"LTP {ltp} already at/above target at fill; exit LIMIT @ {target}")
+            else:
+                trade.gtt_id = await asyncio.to_thread(
+                    self.broker.place_oco_gtt, inst, filled, self.s.order_product, ltp,
+                    sl_trigger, sl_limit, target, target,
+                )
+                self._event("GTT_PLACED", trade, gtt_id=trade.gtt_id, quantity=filled, ltp=ltp, sl_trigger=sl_trigger,
+                            sl_limit=sl_limit, target=target)
+                self._finish(trade, Status.PROTECTED, None)
+                logger.info("[%s] OCO GTT %s active", trade.id, trade.gtt_id)
+        except Exception as exc:
+            self._finish(trade, Status.NEEDS_REVIEW,
+                         f"POSITION {inst.key} qty {filled} IS UNPROTECTED - GTT/exit failed: {exc}", logging.CRITICAL)
+
+    def _start_exit(self, trade: Trade, exit_order_id: str | None, reason: str) -> None:
+        trade.exit_order_id = exit_order_id
+        trade.exit_reason = reason
+        trade.exit_started_at = now_ist().isoformat(timespec="seconds")
+        self._event("EXIT_STARTED", trade, exit_order_id=exit_order_id, reason=reason)
+        self._finish(trade, Status.EXITING, None)
+        logger.info("[%s] Exiting: %s (exit order %s)", trade.id, reason, exit_order_id or "unknown yet")
+
+    async def _check_gtts(self) -> None:
+        for trade in [t for t in self.store.active() if self._mine(t) and t.status == Status.PROTECTED]:
+            try:
+                gtt = await asyncio.to_thread(self.broker.gtt_status, trade.gtt_id)
+            except Exception:
+                logger.warning("[%s] could not read GTT %s", trade.id, trade.gtt_id, exc_info=True)
+                continue
+            status = str(gtt.get("status", "")).lower()
+            if status == "active":
+                continue
+            if status == "triggered":
+                leg = gtt.get("leg")
+                self._start_exit(trade, gtt.get("exit_order_id"), f"GTT triggered{f' ({leg})' if leg else ''}")
+            else:
+                self._finish(trade, Status.NEEDS_REVIEW, f"GTT {trade.gtt_id} is {status} - position may be unprotected",
+                             logging.CRITICAL)
+
+    async def _check_exits(self) -> None:
+        """An exit is only done when its order is COMPLETE and Kite shows the position flat."""
+        exiting = [t for t in self.store.active() if self._mine(t) and t.status == Status.EXITING]
+        if not exiting:
+            return
+        orders = {str(o["order_id"]): o for o in await asyncio.to_thread(self.broker.orders)}
+        positions = await asyncio.to_thread(self.broker.positions)
+        now = now_ist()
+
+        for trade in exiting:
+            exit_price = None
+            order = orders.get(str(trade.exit_order_id)) if trade.exit_order_id else None
+            if order is not None:
+                status = str(order.get("status", "")).upper()
+                if status in ("REJECTED", "CANCELLED"):
+                    self._finish(trade, Status.NEEDS_REVIEW,
+                                 f"exit order {trade.exit_order_id} {status.lower()} "
+                                 f"({order.get('status_message') or 'no reason'}) - POSITION STILL OPEN, EXIT MANUALLY",
+                                 logging.CRITICAL)
+                    continue
+                if status == "COMPLETE":
+                    exit_price = float(order.get("average_price") or 0) or None
+
+            net = sum(int(p.get("quantity") or 0) for p in positions
+                      if p.get("tradingsymbol") == trade.tradingsymbol and p.get("exchange") == trade.exchange)
+            others = sum(t.filled_quantity for t in self.store.active()
+                         if t.id != trade.id and t.tradingsymbol == trade.tradingsymbol
+                         and t.status in Status.IN_POSITION and self._mine(t))
+            flat = net <= others
+            order_done = (trade.exit_order_id is None) or (exit_price is not None)
+
+            if flat and order_done:
+                trade.exit_price = exit_price
+                trade.exited_at = now.isoformat(timespec="seconds")
+                if exit_price is not None and trade.avg_fill_price:
+                    trade.pnl_points = round(exit_price - trade.avg_fill_price, 2)
+                    trade.pnl = round(trade.pnl_points * trade.filled_quantity, 2)
+                detail = f"{trade.exit_reason}; exit filled @ {exit_price}, position flat"
+                trade.exit_reason = self._exit_label(trade)
+                self._event("EXIT_FILLED", trade, exit_order_id=trade.exit_order_id, exit_price=exit_price,
+                            net_qty=net, pnl=trade.pnl)
+                self._finish(trade, Status.CLOSED, detail)
+                logger.info("[%s] P&L %s", trade.id, trade.pnl)
+                continue
+
+            started = dt.datetime.fromisoformat(trade.exit_started_at) if trade.exit_started_at else now
+            elapsed = (now - started).total_seconds()
+
+            # Exit order still open: chase it down to just below the current price.
+            if (elapsed < self.s.exit_fill_timeout_seconds and order is not None and exit_price is None
+                    and await self._maybe_chase_exit(trade, now, elapsed)):
+                continue
+
+            if elapsed >= self.s.exit_fill_timeout_seconds or (
+                    trade.exit_chase_count >= self.s.exit_chase_max_tries and self._since_last_chase(trade, now)
+                    >= self.s.exit_chase_interval_seconds):
+                self._finish(trade, Status.NEEDS_REVIEW,
+                             f"exit not confirmed after {int(elapsed)}s and {trade.exit_chase_count} price change(s) "
+                             f"(order {trade.exit_order_id}, net qty {net}). CHECK KITE AND EXIT MANUALLY",
+                             logging.CRITICAL)
+
+    @staticmethod
+    def _exit_label(trade: Trade) -> str:
+        """Short exit category for reports: TARGET / STOPLOSS / IMMEDIATE_* / UNKNOWN."""
+        reason = trade.exit_reason or ""
+        if "at fill" in reason:
+            return "IMMEDIATE_SL" if "SL" in reason else "IMMEDIATE_TARGET"
+        if trade.exit_price is None:
+            return "UNKNOWN"
+        if trade.target_price is not None and trade.exit_price >= trade.target_price - (trade.tick_size or 0.05) / 2:
+            return "TARGET"
+        if trade.avg_fill_price is not None and trade.exit_price < trade.avg_fill_price:
+            return "STOPLOSS"
+        return "OTHER"
+
+    @staticmethod
+    def _since_last_chase(trade: Trade, now: dt.datetime) -> float:
+        if not trade.exit_last_chase_at:
+            return float("inf")
+        return (now - dt.datetime.fromisoformat(trade.exit_last_chase_at)).total_seconds()
+
+    async def _maybe_chase_exit(self, trade: Trade, now: dt.datetime, elapsed: float) -> bool:
+        """Move the exit LIMIT to LTP - EXIT_CHASE_OFFSET. Returns True if a modify was sent."""
+        s = self.s
+        if trade.exit_chase_count >= s.exit_chase_max_tries or elapsed < s.exit_chase_after_seconds:
+            return False
+        if self._since_last_chase(trade, now) < s.exit_chase_interval_seconds:
+            return True  # waiting between chase steps
+        inst = self._instrument(trade)
+        try:
+            ltp = await asyncio.to_thread(self.broker.ltp, inst)
+        except Exception:
+            logger.warning("[%s] no LTP for exit chase", trade.id, exc_info=True)
+            return False
+        price = max(inst.tick_size, inst.round_down(ltp - s.exit_chase_offset))
+        try:
+            await asyncio.to_thread(self.broker.modify_price, trade.exit_order_id, price)
+        except Exception as exc:
+            logger.warning("[%s] exit chase modify failed: %s", trade.id, exc)
+            return False
+        trade.exit_chase_count += 1
+        trade.exit_last_chase_at = now.isoformat(timespec="seconds")
+        self._event("EXIT_CHASE", trade, exit_order_id=trade.exit_order_id, new_price=price, ltp=ltp,
+                    step=trade.exit_chase_count)
+        self.store.save(trade)
+        logger.warning("[%s] Exit %s not filled; moved limit to %s (LTP %s) - chase %d/%d", trade.id,
+                       trade.exit_order_id, price, ltp, trade.exit_chase_count, s.exit_chase_max_tries)
+        return True
+
+    # ------------------------------------------------------------------ reporting
+    def summary(self) -> str:
+        today = now_ist().date().isoformat()
+        rows = [t for t in self.store.trades.values() if t.created_at[:10] == today and self._mine(t)]
+        if not rows:
+            return "No trades today."
+        lines = [f"{t.id}  {t.tradingsymbol or t.signal_key:<22} {t.status:<13} fill={t.avg_fill_price} "
+                 f"exit={t.exit_price} pnl={t.pnl}" for t in rows]
+        total = sum(t.pnl or 0 for t in rows)
+        return "\n".join(lines + [f"Total realised P&L: {round(total, 2)}"])

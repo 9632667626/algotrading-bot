@@ -1,237 +1,81 @@
-# AlgoTrading Bot
+# Telegram → Zerodha signal bot (rewrite)
 
-A comprehensive Python-based algorithmic trading bot designed for automated trading strategies, real-time market analysis, and portfolio management.
+New code lives in `algobot/` and is started with `run_bot.py`. The old `src/` code is untouched; delete it once you're happy with the new bot.
 
-## Features
-
-- **Multiple Trading Strategies**: Implement and backtest various trading strategies
-- **Real-time Market Data**: Integration with market data providers
-- **Risk Management**: Built-in position sizing and risk controls
-- **Portfolio Management**: Track and manage multiple positions
-- **Backtesting Engine**: Test strategies against historical data
-- **Logging & Monitoring**: Comprehensive logging and performance metrics
-- **Modular Architecture**: Easy to extend with new strategies and features
-- **Telegram Integration**: Read trading signals from Telegram channels
-
-## Project Structure
+## Setup (once)
 
 ```
-algotrading-bot/
-├── src/
-│   ├── strategies/              # Trading strategy implementations
-│   │   ├── base_strategy.py
-│   │   ├── momentum_strategy.py
-│   │   └── mean_reversion_strategy.py
-│   ├── market_data/            # Market data handlers
-│   │   ├── data_provider.py
-│   │   ├── live_data.py
-│   │   └── historical_data.py
-│   ├── execution/              # Order execution engine
-│   ├── portfolio/              # Portfolio management
-│   │   └── portfolio.py
-│   ├── risk_management/        # Risk controls
-│   │   └── risk_manager.py
-│   ├── backtesting/            # Backtesting engine
-│   │   └── backtest_engine.py
-│   ├── integrations/           # External integrations
-│   │   └── telegram_handler.py
-│   ├── utils/                  # Utility functions
-│   │   ├── logger.py
-│   │   ├── config_loader.py
-│   │   └── helpers.py
-│   └── main.py                 # Main entry point
-├── tests/                      # Test suite
-├── config/                     # Configuration files
-├── data/                       # Data storage
-├── logs/                       # Log files
-├── examples/                   # Example scripts
-├── docs/                       # Documentation
-├── requirements.txt            # Python dependencies
-├── setup.py                    # Package setup
-├── pyproject.toml              # Project configuration
-├── Makefile                    # Development commands
-├── .env.example                # Environment variables template
-├── .gitignore                  # Git ignore rules
-└── README.md                   # This file
+pip install -r requirements-bot.txt
 ```
 
-## Getting Started
+Copy the settings you need from `bot_settings.example` into `.env`.
 
-### Prerequisites
+## Every trading day
 
-- Python 3.8 or higher
-- pip or conda
-- Git
-
-### Installation
-
-1. Clone the repository:
-```bash
-git clone https://github.com/9632667626/algotrading-bot.git
-cd algotrading-bot
+```
+python generate_kite_token.py      # fresh Kite token (expires daily)
+python run_bot.py --paper          # simulated, with live prices
+python run_bot.py --live           # real orders
+python run_bot.py --status         # today's trades
+python run_bot.py --report         # P&L, win rate, slippage, skipped signals (last 30 days)
+python run_bot.py --report 7       # same, last 7 days
+python run_bot.py --trade <id>     # every action taken for one trade, with times
+python run_bot.py --parse "Nifty 23500PE\nGood Above @ 180\nSl : 160"
 ```
 
-2. Create a virtual environment:
-```bash
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+The first Telegram run in user mode asks for the login code Telegram sends to your phone. After that it reuses `trading_bot_session.session`.
+
+## What happens to a signal
+
+1. The message is parsed for the underlying, strike, CE/PE, the "Good Above" price, the SL, and an optional "Target". Anything else is ignored.
+2. **Repeat signals for the same strike/type:**
+   - **Same entry price** as a running trade: ignored (the channel reposted it).
+   - **New entry price** while the earlier entry is still waiting: the old order is cancelled and the new one placed. If the old one filled just before the cancel, it keeps its GTT and the new signal becomes a second trade.
+   - **New entry price** after the earlier trade has filled: taken as a second trade with its own GTT.
+   - The bot never re-enters on its own. A new trade only comes from a new Telegram message.
+3. These checks run in order:
+   - weekends are skipped
+   - signals after `ENTRY_CANCEL_TIME` are skipped
+   - signals before 09:15 are ignored or queued (`OUTSIDE_HOURS_ACTION`)
+4. The nearest-expiry option is looked up in the Kite instrument list. NIFTY/BANKNIFTY/FINNIFTY/MIDCPNIFTY use NFO; SENSEX/BANKEX use BFO. Lot size and tick size come from Kite.
+5. **Live only:** if Kite already has an open BUY order or a position in that option that this bot didn't place, the signal is skipped. That could be a manual trade, the old bot, or another PC.
+6. If LTP is **already above the entry** (e.g. entry 165, LTP 170), the bot **buys at market** right away. It sends a LIMIT at LTP + 2 so the fill can't be far above the LTP. SL stays from the message, and **target = actual fill + 10** (fill 171 → target 181). If that order hasn't filled within 20 s, it is cancelled. **If LTP is more than 10 points above the entry** (`MAX_CHASE_POINTS`), the signal is ignored: entry 165, LTP 177 → ignored; LTP 175 → bought. Set `ABOVE_TRIGGER_ACTION=skip` to never buy above the entry.
+7. Otherwise a **BUY SL-limit** order goes in: trigger = signal price, limit = trigger + `ENTRY_LIMIT_BUFFER` (default 1, e.g. 150 → 151). Qty = `LOTS_PER_TRADE` × lot size. SL-M isn't used because NSE doesn't allow it for options.
+8. Every `POLL_INTERVAL_SECONDS` the bot checks the order:
+   - **Filled:** a SELL two-leg OCO GTT is placed for the filled qty. SL trigger = message SL − `SL_TRIGGER_OFFSET` (1), sell limit = trigger − `SL_LIMIT_BUFFER` (2). For example, SL 180 → trigger 179 → limit 177. Target = the message's target, or average fill + `TARGET_POINTS` if the message has none.
+   - **Partly filled** for `PARTIAL_FILL_WAIT_SECONDS`: the rest is cancelled and the filled qty is protected.
+   - **Rejected/cancelled with nothing filled:** logged, no GTT.
+   - **Still pending at `ENTRY_CANCEL_TIME`:** cancelled.
+   - **Price already beyond SL or target at fill time:** an immediate LIMIT exit is placed instead of the GTT.
+9. **Exit verification:** when the GTT triggers, the bot follows the exit order Kite placed. The trade is marked CLOSED, with exit price and P&L, only when that order is COMPLETE **and** Kite positions show the quantity is flat. If the exit order hasn't filled after 5 seconds (for example the price gapped below the limit), the bot **chases** it. Every 3 seconds it moves the limit to LTP − 1, up to 10 times. If the exit is rejected, or still not filled within `EXIT_FILL_TIMEOUT_SECONDS`, the bot logs **NEEDS_REVIEW**.
+10. **Telegram alerts:** you get a message for every entry placed, fill + GTT, exit with P&L, skipped signal and NEEDS_REVIEW. In user mode they go to your own "Saved Messages".
+
+Every step is logged to the console and `logs/algobot.log`, and stored in the database (below), so a restart resumes monitoring. Stopping the bot (Ctrl+C) cancels entries that are still pending, so nothing fills unprotected while it's off.
+
+`run_bot.py` refuses to start if another copy, or the old `src/main.py` bot, is already running, and vice versa.
+
+**NEEDS_REVIEW** in the log means a position may be unprotected or not exited. Open Kite and fix it by hand.
+
+## Database (`data/algobot.db`, SQLite)
+
+All database code is in `algobot/db.py`; the trading logic has no SQL.
+
+| Table | One row per | Holds |
+|---|---|---|
+| `signals` | Telegram message | raw text, parsed values, decision (TRADED / REPEAT_IGNORED / SKIPPED / NOT_A_SIGNAL / ...) and reason. A Telegram message can only be stored once, so it can never be traded twice, even after a restart. |
+| `trades` | trade | plan, entry order, fill price and time, GTT, exit order, exit price, chase steps, P&L, status |
+| `events` | action | timeline: order placed, fills, cancels, GTT placed/triggered, chase steps, alerts, every status change, with the exact values |
+
+- The message is saved **before** the bot acts on it, and the trade **before** each order is sent.
+- If you add a field to `Trade` later, it's added to the database automatically at startup.
+- An old `data/trades.json` is imported once and renamed `trades.imported.json`.
+- Open the file with the free **DB Browser for SQLite** app, even while the bot is running.
+- Back it up regularly (on AWS: a daily copy to S3).
+
+## Tests
+
+```
+python -m pytest tests_algobot -q
 ```
 
-3. Install dependencies:
-```bash
-pip install -r requirements.txt
-```
-
-4. Configure environment variables:
-```bash
-cp .env.example .env
-# Edit .env with your settings
-```
-
-## Usage
-
-### Running the Trading Bot
-
-```bash
-python src/main.py
-```
-
-### Running Backtests
-
-```bash
-python -m src.backtesting.backtest_engine --config config/config.yaml
-```
-
-### Running Tests
-
-```bash
-pytest tests/
-```
-
-### Development Commands
-
-```bash
-make help          # See all available commands
-make format        # Format code
-make lint          # Run linting
-make test          # Run tests
-make run           # Run the bot
-```
-
-## Configuration
-
-Configuration files are in the `config/` directory:
-
-- `config.yaml` - Main configuration
-- `strategies.yaml` - Strategy parameters
-- `telegram.yaml` - Telegram integration settings
-
-## Telegram Integration
-
-Read trading signals from Telegram channels:
-
-```python
-from src.integrations.telegram_handler import TelegramHandler
-import asyncio
-
-async def main():
-    handler = TelegramHandler(config)
-    await handler.connect()
-    messages = await handler.get_channel_messages(limit=10)
-    await handler.disconnect()
-
-asyncio.run(main())
-```
-
-See [TELEGRAM_SETUP.md](docs/TELEGRAM_SETUP.md) for detailed setup instructions.
-
-## Trading Strategies
-
-### Momentum Strategy
-
-Uses moving average crossovers to detect momentum shifts.
-
-### Mean Reversion Strategy
-
-Identifies overbought/oversold conditions using Bollinger Bands.
-
-### Custom Strategies
-
-Create your own by inheriting from `BaseStrategy`:
-
-```python
-from src.strategies.base_strategy import BaseStrategy
-
-class MyStrategy(BaseStrategy):
-    def calculate_signal(self, market_data):
-        # Your logic here
-        return 'BUY'  # or 'SELL' or 'HOLD'
-```
-
-## Testing
-
-Run all tests:
-```bash
-pytest tests/ -v
-```
-
-With coverage:
-```bash
-pytest tests/ --cov=src --cov-report=html
-```
-
-## Risk Management
-
-The bot includes:
-- Position sizing based on account risk
-- Stop loss calculation
-- Take profit levels
-- Daily loss limits
-- Maximum position size limits
-
-## Logging
-
-Logs are stored in the `logs/` directory:
-- File logs: `logs/trading_YYYYMMDD.log`
-- Console output for real-time monitoring
-
-## Contributing
-
-1. Create a new branch for features/fixes
-2. Make your changes
-3. Add tests for new functionality
-4. Ensure all tests pass
-5. Submit a pull request
-
-## Risk Disclaimer
-
-⚠️ **This is an algorithmic trading bot for educational purposes.** Trading carries risk including potential loss of principal. Use with caution and always:
-- Start with paper trading
-- Test thoroughly on historical data
-- Use appropriate position sizing and risk management
-- Monitor trades actively
-- Never invest money you can't afford to lose
-
-## License
-
-MIT License - See LICENSE file for details
-
-## Support
-
-For issues or questions:
-- Open an issue on GitHub
-- Check the documentation in `docs/`
-- Review example scripts in `examples/`
-
-## Roadmap
-
-- [ ] Live trading integration
-- [ ] Multi-exchange support
-- [ ] Advanced risk management
-- [ ] Machine learning optimization
-- [ ] Web dashboard
-- [ ] Mobile app integration
-
----
-
-**Happy Trading! 📈**
+These use a fake Kite client. No network or orders are involved.
