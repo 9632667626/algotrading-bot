@@ -6,7 +6,8 @@ this function exchanges it for an access token and saves it, encrypted, in SSM P
 The bot on EC2 picks it up within ~10 seconds.
 
 Environment variables (set on the Lambda function):
-    KITE_API_KEY        your Kite Connect API key
+    KITE_API_KEY        your Kite Connect API key (optional; otherwise read from KEY_PARAM)
+    KEY_PARAM           SSM parameter holding the Kite API key           (default /algobot/kite_api_key)
     SECRET_PARAM        SSM SecureString holding the Kite API secret   (default /algobot/kite_api_secret)
     TOKEN_PARAM         SSM SecureString the token is written to       (default /algobot/kite_access_token)
 
@@ -63,10 +64,11 @@ def handler(event, context):
         return _page(400, "Missing login details",
                      "Open the login link the bot sent you on Telegram and log in to Kite.")
 
-    api_key = os.environ["KITE_API_KEY"]
     secret_param = os.environ.get("SECRET_PARAM", "/algobot/kite_api_secret")
     token_param = os.environ.get("TOKEN_PARAM", "/algobot/kite_access_token")
     try:
+        api_key = os.environ.get("KITE_API_KEY") or _ssm.get_parameter(
+            Name=os.environ.get("KEY_PARAM", "/algobot/kite_api_key"), WithDecryption=True)["Parameter"]["Value"]
         api_secret = _ssm.get_parameter(Name=secret_param, WithDecryption=True)["Parameter"]["Value"]
         session = _exchange(api_key, api_secret, request_token)
     except Exception as exc:  # never echo secrets; the message is from Kite or AWS

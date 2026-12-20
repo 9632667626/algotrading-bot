@@ -162,6 +162,17 @@ def test_lambda_stores_token(lam, monkeypatch):
     assert stored["access_token"] == "tok123" and token_is_from_today(stored["created_at"])
 
 
+def test_lambda_reads_api_key_from_ssm(lam, monkeypatch):
+    mod, ssm = lam
+    monkeypatch.delenv("KITE_API_KEY")
+    store = {"/algobot/kite_api_key": "KEYFROMSSM", "/algobot/kite_api_secret": "SEC"}
+    ssm.get_parameter = lambda Name, WithDecryption: {"Parameter": {"Value": store[Name]}}
+    seen = {}
+    monkeypatch.setattr(mod, "_exchange", lambda k, s, r: seen.update(k=k, s=s) or {"access_token": "t"})
+    assert mod.handler({"queryStringParameters": {"request_token": "abc"}}, None)["statusCode"] == 200
+    assert seen == {"k": "KEYFROMSSM", "s": "SEC"}
+
+
 def test_lambda_rejects_bad_requests(lam):
     mod, _ = lam
     assert mod.handler({"queryStringParameters": None}, None)["statusCode"] == 400

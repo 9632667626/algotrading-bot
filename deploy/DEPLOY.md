@@ -37,8 +37,9 @@ Kite developer console (developers.kite.trade → your app):
 - **Redirect URL** → the Lambda Function URL
 - **Allowed IPs** → the Elastic IP
 
-SSM Parameter Store (AWS console → Systems Manager → Parameter Store → Create parameter):
-- Name `/algobot/kite_api_secret`, type **SecureString**, value = your Kite API secret
+SSM Parameter Store (AWS console → region **Mumbai** → Systems Manager → Parameter Store → Create parameter), both type **SecureString**:
+- `/algobot/kite_api_key` = your Kite API key
+- `/algobot/kite_api_secret` = your Kite API secret
 
 ## Everyday commands (Session Manager terminal)
 
