@@ -30,7 +30,31 @@ NotifierSetter = Callable[[Callable[[str], Awaitable[None]]], None]
 
 def _chat_ref(value: str):
     v = value.strip()
-    return int(v) if v.lstrip("-").isdigit() else v
+    if not v.lstrip("-").isdigit():
+        return v
+    n = int(v)
+    # Channel/supergroup ids are -100xxxxxxxxxx. A positive 100... id is almost always the
+    # same channel with the minus sign missing; Telethon would otherwise read it as a user.
+    if n > 0 and v.startswith("100") and len(v) >= 13:
+        n = -n
+    return n
+
+
+async def _resolve_chat(client, ref: str):
+    """Find a chat by @username or numeric id. A fresh login has no cached chats, so if the
+    first lookup fails, load your chat list (dialogs) once and try again."""
+    target = _chat_ref(ref)
+    try:
+        return await client.get_entity(target)
+    except ValueError:
+        await client.get_dialogs()
+        try:
+            return await client.get_entity(target)
+        except ValueError as exc:
+            raise ValueError(
+                f"Telegram chat {ref!r} not found. Use the channel's @username, or its id starting with -100, "
+                "and make sure this Telegram account has joined the channel."
+            ) from exc
 
 
 async def run_user_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None) -> None:
@@ -46,7 +70,7 @@ async def run_user_listener(s: Settings, on_message: Handler, set_notifier: Noti
 
     chats = []
     for ref in s.telegram_chats:
-        entity = await client.get_entity(_chat_ref(ref))
+        entity = await _resolve_chat(client, ref)
         chats.append(entity)
         logger.info("Telegram: listening to '%s' (id %s)", getattr(entity, "title", ref), entity.id)
 
@@ -85,7 +109,7 @@ async def telegram_login(s: Settings) -> str:
     await client.start(phone=s.telegram_phone)
     me = await client.get_me()
     for ref in s.telegram_chats:
-        entity = await client.get_entity(_chat_ref(ref))
+        entity = await _resolve_chat(client, ref)
         logger.info("Can read signal chat '%s' (id %s)", getattr(entity, "title", ref), entity.id)
     await client.disconnect()
     return getattr(me, "username", None) or str(me.id)

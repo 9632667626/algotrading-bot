@@ -184,3 +184,28 @@ def test_lambda_checksum():
     import hashlib
     expected = hashlib.sha256(b"key" + b"req" + b"sec").hexdigest()
     assert len(expected) == 64
+
+
+def test_chat_ref_fixes_missing_minus():
+    from algobot.telegram_source import _chat_ref
+    assert _chat_ref("1003714432547") == -1003714432547
+    assert _chat_ref("-1003714432547") == -1003714432547
+    assert _chat_ref("@sstradersnifty") == "@sstradersnifty"
+    assert _chat_ref("123456789") == 123456789          # a real user id stays positive
+
+
+def test_resolve_chat_loads_dialogs_on_fresh_session():
+    from algobot.telegram_source import _resolve_chat
+
+    class Client:
+        def __init__(self):
+            self.loaded = False
+
+        async def get_entity(self, target):
+            if not self.loaded:
+                raise ValueError("not cached")
+            return ("chat", target)
+
+        async def get_dialogs(self):
+            self.loaded = True
+    assert asyncio.run(_resolve_chat(Client(), "1003714432547")) == ("chat", -1003714432547)
