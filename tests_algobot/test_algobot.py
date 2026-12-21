@@ -624,7 +624,7 @@ def test_signal_decisions_recorded(clock, settings):
     assert rows["c:1"]["decision"] == "NOT_A_SIGNAL" and rows["c:1"]["parsed_ok"] == 0
     assert rows["c:2"]["decision"] == "TRADED" and rows["c:2"]["trade_id"] == t1.id
     assert rows["c:2"]["entry"] == 180 and rows["c:2"]["stoploss"] == 160
-    assert rows["c:3"]["decision"] == "REPEAT_IGNORED"
+    assert rows["c:3"]["decision"] == "DUPLICATE_IGNORED"
     assert rows["c:4"]["decision"] == "TRADED" and "replaced pending entry 180" in rows["c:4"]["decision_reason"]
     assert rows["c:5"]["decision"] == "SKIPPED" and "MAX_CHASE_POINTS" in rows["c:5"]["decision_reason"]
 
@@ -662,3 +662,130 @@ def test_new_trade_fields_become_columns(tmp_path):
     db = Database(tmp_path / "x.db")
     cols = {r["name"] for r in db.query("PRAGMA table_info(trades)")}
     assert {"id", "status", "pnl", "exit_chase_count", "market_entry", "ltp_at_signal"} <= cols
+
+
+# ----------------------------------------------------------------- indicative alerts / updates
+def _alerts(mgr):
+    sent = []
+
+    async def notifier(text):
+        sent.append(text)
+    mgr.notifier = notifier
+    return sent
+
+
+def _drain():
+    async def nop():
+        await asyncio.sleep(0)
+    return nop()
+
+
+def test_sl_hit_alert_is_red_with_day_pnl(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    sent = _alerts(mgr)
+    fake.add_order("801", "OPEN")
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "801"}}}]}
+
+    async def go():
+        await mgr._check_gtts()
+        fake.fill("801", 150, 157)
+        await mgr._check_exits()
+        await asyncio.sleep(0)
+    run(go())
+    closed = [m for m in sent if "STOPLOSS HIT" in m]
+    assert closed and closed[0].startswith("\U0001f534\U0001f534\U0001f534")
+    assert "-\u20b93,600.00" in closed[0] and "Today's P&L" in closed[0] and "0W / 1L" in closed[0]
+
+
+def test_target_hit_alert_is_green(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    sent = _alerts(mgr)
+    fake.add_order("802", "OPEN")
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "802"}}}]}
+
+    async def go():
+        await mgr._check_gtts()
+        fake.fill("802", 150, 191)
+        await mgr._check_exits()
+        await asyncio.sleep(0)
+    run(go())
+    closed = [m for m in sent if "TARGET HIT" in m][0]
+    assert closed.startswith("\U0001f7e2\U0001f7e2\U0001f7e2") and "+\u20b91,500.00" in closed and "1W / 0L" in closed
+    assert "\U0001f7e2" in mgr.summary() and "+\u20b91,500.00" in mgr.summary()
+
+
+def test_duplicate_call_alert_has_details(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    sent = _alerts(mgr)
+
+    async def go():
+        await mgr.handle_message(SIG.format(180), 1)
+        await mgr.handle_message(SIG.format(180), 2)
+        await asyncio.sleep(0)
+    run(go())
+    dup = [m for m in sent if "DUPLICATE CALL IGNORED" in m][0]
+    assert "entry 180 | SL 160" in dup and "Already running" in dup and len(fake.placed) == 1
+
+
+def test_same_entry_new_sl_updates_pending_trade(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    sent = _alerts(mgr)
+
+    async def go():
+        t = await mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160", 1)
+        await mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 165 Target 200", 2)
+        await asyncio.sleep(0)
+        return t
+    t = run(go())
+    assert len(fake.placed) == 1 and mgr.store.trades[t.id].stoploss == 165 and mgr.store.trades[t.id].signal_target == 200
+    upd = [m for m in sent if "ORDER UPDATED" in m][0]
+    assert "SL 160 \u2192 165" in upd and "target fill+N \u2192 200" in upd
+    fake.fill(t.entry_order_id, 150, 181)
+    fake.ltp_value = 182
+    run(mgr._check_entries())
+    assert fake.gtts[0]["trigger_values"] == [164, 200]
+
+
+def test_same_entry_new_sl_modifies_live_gtt(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    fake.modified_gtts = []
+    fake.modify_gtt = lambda **kw: fake.modified_gtts.append(kw)
+    sent = _alerts(mgr)
+
+    async def go():
+        await mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 170", 5)
+        await asyncio.sleep(0)
+    run(go())
+    assert fake.modified_gtts[0]["trigger_values"] == [169, 191]
+    assert [o["price"] for o in fake.modified_gtts[0]["orders"]] == [167, 191]
+    assert mgr.store.trades[trade.id].sl_trigger == 169
+    assert any("ORDER UPDATED" in m and "SL 160 \u2192 170" in m for m in sent)
+
+
+def test_update_not_applied_when_price_beyond_new_sl(clock, settings):
+    fake, mgr, trade = _protected(clock, settings)
+    fake.modify_gtt = lambda **kw: (_ for _ in ()).throw(AssertionError("must not modify"))
+    sent = _alerts(mgr)
+    fake.ltp_value = 172
+
+    async def go():
+        await mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 175", 6)
+        await asyncio.sleep(0)
+    run(go())
+    assert any("UPDATE NOT APPLIED" in m for m in sent) and mgr.store.trades[trade.id].stoploss == 160
+
+
+def test_entry_change_alert_shows_old_and_new(clock, settings):
+    fake = FakeKite()
+    mgr = make(settings, fake)
+    sent = _alerts(mgr)
+
+    async def go():
+        await mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160", 1)
+        await mgr.handle_message("Nifty 23500PE Good Above @ 185 Sl : 170", 2)
+        await asyncio.sleep(0)
+    run(go())
+    upd = [m for m in sent if "ORDER UPDATED" in m][0]
+    assert "entry 180 \u2192 185" in upd and "SL 160 \u2192 170" in upd

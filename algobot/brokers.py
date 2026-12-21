@@ -132,6 +132,18 @@ class KiteBroker:
         )
         return str(resp.get("trigger_id") if isinstance(resp, dict) else resp)
 
+    def modify_oco_gtt(self, gtt_id: str, inst: Instrument, quantity: int, product: str, last_price: float,
+                       sl_trigger: float, sl_limit: float, target_trigger: float, target_limit: float) -> None:
+        leg = dict(exchange=inst.exchange, tradingsymbol=inst.tradingsymbol,
+                   transaction_type=self.kite.TRANSACTION_TYPE_SELL, quantity=quantity,
+                   order_type=self.kite.ORDER_TYPE_LIMIT, product=product)
+        logger.info("Kite modify_gtt %s SL %s/%s target %s", gtt_id, sl_trigger, sl_limit, target_trigger)
+        self.kite.modify_gtt(
+            trigger_id=int(gtt_id), trigger_type=self.kite.GTT_TYPE_OCO, tradingsymbol=inst.tradingsymbol,
+            exchange=inst.exchange, trigger_values=[sl_trigger, target_trigger], last_price=last_price,
+            orders=[dict(leg, price=sl_limit), dict(leg, price=target_limit)],
+        )
+
     def positions(self) -> list[dict]:
         """Net positions: dicts with tradingsymbol, exchange, product, quantity."""
         return self.kite.positions().get("net", [])
@@ -281,6 +293,17 @@ class PaperBroker:
                     gtt.update(status="triggered", exit_order_id=oid, leg=leg)
                     logger.info("[PAPER] GTT %s %s hit, sold @ %s", gtt_id, leg, price)
             return {"status": gtt["status"], "exit_order_id": gtt.get("exit_order_id"), "leg": gtt.get("leg")}
+
+    def modify_oco_gtt(self, gtt_id, inst, quantity, product, last_price, sl_trigger, sl_limit,
+                       target_trigger, target_limit) -> None:
+        with self._lock:
+            gtt = self._gtts[gtt_id]
+            if gtt["status"] != "active":
+                raise BrokerError(f"GTT {gtt_id} is {gtt['status']}")
+            gtt.update(sl_trigger=sl_trigger, sl_limit=sl_limit, target_trigger=target_trigger,
+                       target_limit=target_limit)
+        logger.info("[PAPER] GTT %s modified: SL %s (limit %s) / target %s", gtt_id, sl_trigger, sl_limit,
+                    target_trigger)
 
     def positions(self) -> list[dict]:
         with self._lock:

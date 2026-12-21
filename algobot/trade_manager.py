@@ -88,21 +88,52 @@ class TradeManager:
                         signal_id=trade.signal_id if trade else None,
                         **{k: v for k, v in details.items() if v is not None})
 
-    def _alert(self, trade: Trade, status: str, note: str | None) -> None:
+    # ------------------------------------------------------------------ alerts / P&L
+    WIN_LABELS = {"TARGET", "IMMEDIATE_TARGET"}
+    LOSS_LABELS = {"STOPLOSS", "IMMEDIATE_SL"}
+
+    @staticmethod
+    def _money(value: float | None) -> str:
+        if value is None:
+            return "n/a"
+        sign = "+" if value > 0 else "-" if value < 0 else ""
+        return f"{sign}\u20b9{abs(value):,.2f}"
+
+    def day_pnl(self) -> dict:
+        """Realised P&L of today's closed trades in the current mode."""
+        today = now_ist().date().isoformat()
+        closed = [t for t in self.store.trades.values()
+                  if self._mine(t) and t.status == Status.CLOSED and (t.exited_at or t.created_at)[:10] == today]
+        pnls = [t.pnl for t in closed if t.pnl is not None]
+        return {"total": round(sum(pnls), 2), "trades": len(closed),
+                "wins": sum(1 for p in pnls if p > 0), "losses": sum(1 for p in pnls if p <= 0)}
+
+    def _day_line(self) -> str:
+        d = self.day_pnl()
+        icon = "\U0001f7e2" if d["total"] > 0 else "\U0001f534" if d["total"] < 0 else "\u26aa"
+        return (f"\U0001f4ca Today's P&L: {icon} {self._money(d['total'])}  "
+                f"({d['trades']} closed: {d['wins']}W / {d['losses']}L)")
+
+    def _closed_text(self, trade: Trade) -> str:
+        label = trade.exit_reason or ""
+        if label in self.WIN_LABELS:
+            head = "\U0001f7e2\U0001f7e2\U0001f7e2 TARGET HIT \u2705"
+        elif label in self.LOSS_LABELS:
+            head = "\U0001f534\U0001f534\U0001f534 STOPLOSS HIT \u274c"
+        else:
+            head = "\u26aa TRADE CLOSED"
+        pts = f"{trade.pnl_points:+.2f} pts x {trade.filled_quantity}" if trade.pnl_points is not None else ""
+        return "\n".join([
+            f"{head}  [{self.s.trade_mode.upper()}]",
+            f"{trade.tradingsymbol}",
+            f"Entry {trade.avg_fill_price} \u2192 Exit {trade.exit_price}  ({pts})",
+            f"Trade P&L: {self._money(trade.pnl)}",
+            self._day_line(),
+        ])
+
+    def _send(self, text: str, trade: Trade | None = None) -> None:
         if not (self.notifier and self.s.alerts_enabled):
             return
-        icon = {"NEEDS_REVIEW": "🚨 ACTION NEEDED", "CLOSED": "✅", "PROTECTED": "🛡", "ENTRY_PENDING": "⏳",
-                "EXITING": "↩️", "SKIPPED": "⏭", "NO_FILL": "✖️", "REPLACED": "🔁"}.get(status, "")
-        parts = [f"{icon} [{self.s.trade_mode.upper()}] {trade.tradingsymbol or trade.signal_key}: {status}"]
-        if status == Status.ENTRY_PENDING:
-            parts.append(f"BUY {trade.quantity} {trade.entry_order_type} trigger {trade.entry_trigger} limit {trade.entry_limit}")
-        if status == Status.PROTECTED:
-            parts.append(f"filled {trade.filled_quantity} @ {trade.avg_fill_price} | SL {trade.sl_trigger} | target {trade.target_price}")
-        if status == Status.CLOSED and trade.pnl is not None:
-            parts.append(f"exit @ {trade.exit_price} | P&L {trade.pnl}")
-        if note:
-            parts.append(note)
-        text = "\n".join(parts)
 
         async def send():
             await self.notifier(text)
@@ -113,6 +144,33 @@ class TradeManager:
             return
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _alert(self, trade: Trade, status: str, note: str | None) -> None:
+        if status == Status.CLOSED:
+            text = self._closed_text(trade)
+            logger.info("%s", text.replace("\n", " | "))
+            self._send(text, trade)
+            return
+        icon = {"NEEDS_REVIEW": "\U0001f6a8 ACTION NEEDED", "PROTECTED": "\U0001f6e1", "ENTRY_PENDING": "\u23f3",
+                "EXITING": "\u21a9\ufe0f", "SKIPPED": "\u23ed", "NO_FILL": "\u2716\ufe0f",
+                "REPLACED": "\u270f\ufe0f ORDER UPDATED"}.get(status, "")
+        parts = [f"{icon} [{self.s.trade_mode.upper()}] {trade.tradingsymbol or trade.signal_key}: {status}"]
+        if status == Status.ENTRY_PENDING:
+            parts.append(f"BUY {trade.quantity} {trade.entry_order_type} trigger {trade.entry_trigger} "
+                         f"limit {trade.entry_limit} | SL {trade.stoploss}"
+                         + (f" | target {trade.signal_target}" if trade.signal_target else ""))
+        if status == Status.PROTECTED:
+            parts.append(f"filled {trade.filled_quantity} @ {trade.avg_fill_price} | SL {trade.sl_trigger} | "
+                         f"target {trade.target_price}")
+        if note:
+            parts.append(note)
+        self._send("\n".join(parts), trade)
+
+    @staticmethod
+    def _call_text(signal) -> str:
+        tgt = f" | target {signal.target:g}" if signal.target else ""
+        return (f"{signal.underlying} {signal.strike} {signal.option_type} | entry {signal.entry_trigger:g} | "
+                f"SL {signal.stoploss:g}{tgt}")
 
     def _instrument(self, trade: Trade) -> Instrument:
         return Instrument(
@@ -200,13 +258,26 @@ class TradeManager:
                 running = self.store.active_for_key(signal.key, self.s.trade_mode)
                 same = [t for t in running if abs(t.entry_trigger - signal.entry_trigger) < 1e-6]
                 if same:
-                    logger.warning("Repeat signal %s @ %s ignored - trade %s is already %s",
-                                   signal.key, signal.entry_trigger, same[0].id, same[0].status)
-                    self._decide(signal_id, "REPEAT_IGNORED",
-                                 f"same entry as trade {same[0].id} ({same[0].status})", same[0].id)
+                    existing = same[0]
+                    sl_changed = abs(existing.stoploss - signal.stoploss) > 1e-6
+                    tgt_changed = signal.target is not None and signal.target != existing.signal_target
+                    if sl_changed or tgt_changed:
+                        await self._update_trade(existing, signal, signal_id)
+                        return None
+                    current = (f"entry {existing.entry_trigger:g} | SL {existing.stoploss:g}"
+                               + (f" | target {existing.signal_target:g}" if existing.signal_target else ""))
+                    text = (f"\U0001f501 DUPLICATE CALL IGNORED  [{self.s.trade_mode.upper()}]\n"
+                            f"Call: {self._call_text(signal)}\n"
+                            f"Already running: {existing.tradingsymbol or existing.signal_key} ({existing.status}) "
+                            f"{current}  [trade {existing.id}]")
+                    logger.warning("%s", text.replace("\n", " | "))
+                    self._send(text, existing)
+                    self._event("DUPLICATE_IGNORED", existing, raw_text=text)
+                    self._decide(signal_id, "DUPLICATE_IGNORED",
+                                 f"same call as trade {existing.id} ({existing.status})", existing.id)
                     return None
                 for old in [t for t in running if t.status in (Status.QUEUED, Status.ENTRY_PENDING)]:
-                    if not await self._replace_pending(old, signal.entry_trigger):
+                    if not await self._replace_pending(old, signal.entry_trigger, signal):
                         logger.error("Could not confirm that pending entry %s (%s @ %s) was cancelled; "
                                      "new signal @ %s NOT placed to avoid a double position",
                                      old.entry_order_id, old.signal_key, old.entry_trigger, signal.entry_trigger)
@@ -273,7 +344,81 @@ class TradeManager:
                 await self._enter(trade)
                 self._decide_for_trade(trade)
 
-    async def _replace_pending(self, old: Trade, new_price: float) -> bool:
+    @staticmethod
+    def _change_note(old: Trade, signal, new_entry: float | None = None) -> str:
+        changes = []
+        if new_entry is not None and abs(new_entry - old.entry_trigger) > 1e-6:
+            changes.append(f"entry {old.entry_trigger:g} \u2192 {new_entry:g}")
+        if signal is not None and abs(signal.stoploss - old.stoploss) > 1e-6:
+            changes.append(f"SL {old.stoploss:g} \u2192 {signal.stoploss:g}")
+        if signal is not None and signal.target is not None and signal.target != old.signal_target:
+            before = f"{old.signal_target:g}" if old.signal_target else "fill+N"
+            changes.append(f"target {before} \u2192 {signal.target:g}")
+        return "Updated: " + (", ".join(changes) if changes else "no change")
+
+    async def _update_trade(self, trade: Trade, signal, signal_id) -> None:
+        """Same entry, new SL and/or target: update the existing trade instead of opening another."""
+        note = self._change_note(trade, signal)
+        mode = self.s.trade_mode.upper()
+        if trade.status in (Status.QUEUED, Status.ENTRY_PENDING):
+            trade.stoploss = signal.stoploss
+            if signal.target is not None:
+                trade.signal_target = signal.target
+            self.store.save(trade)
+            applied = "applied - used when the entry fills"
+        elif trade.status == Status.PROTECTED:
+            ok, applied = await self._modify_gtt(trade, signal)
+            if not ok:
+                text = (f"\u26a0\ufe0f UPDATE NOT APPLIED  [{mode}] {trade.tradingsymbol}\n{note}\n{applied}")
+                logger.warning("%s", text.replace("\n", " | "))
+                self._send(text, trade)
+                self._decide(signal_id, "UPDATE_FAILED", applied, trade.id)
+                return
+        else:
+            text = (f"\u26a0\ufe0f UPDATE IGNORED  [{mode}] {trade.tradingsymbol}\n{note}\n"
+                    f"Trade is {trade.status} (exit in progress)")
+            logger.warning("%s", text.replace("\n", " | "))
+            self._send(text, trade)
+            self._decide(signal_id, "UPDATE_IGNORED", f"trade {trade.status}", trade.id)
+            return
+        text = (f"\u270f\ufe0f ORDER UPDATED  [{mode}] {trade.tradingsymbol or trade.signal_key} ({trade.status})\n"
+                f"Call: {self._call_text(signal)}\n{note}\n{applied}")
+        logger.info("%s", text.replace("\n", " | "))
+        self._event("TRADE_UPDATED", trade, change=note, applied=applied)
+        self._send(text, trade)
+        self._decide(signal_id, "UPDATED", note, trade.id)
+
+    async def _modify_gtt(self, trade: Trade, signal) -> tuple[bool, str]:
+        """Move the live OCO GTT to the new SL/target. Returns (ok, message)."""
+        inst = self._instrument(trade)
+        new_sl = signal.stoploss
+        sl_trigger = inst.round_down(new_sl - self.s.sl_trigger_offset)
+        sl_limit = max(inst.tick_size, inst.round_down(sl_trigger - self.s.sl_limit_buffer))
+        if signal.target is not None and not trade.market_entry:
+            target = inst.round_up(signal.target)
+        else:
+            target = trade.target_price
+        try:
+            ltp = trade.avg_fill_price if self._offline_paper else await asyncio.to_thread(self.broker.ltp, inst)
+        except Exception as exc:
+            return False, f"could not read LTP: {exc}"
+        if not (sl_trigger < ltp < target):
+            return False, f"LTP {ltp} is already beyond the new SL {sl_trigger} / target {target}; GTT left unchanged"
+        try:
+            await asyncio.to_thread(self.broker.modify_oco_gtt, trade.gtt_id, inst, trade.filled_quantity,
+                                    self.s.order_product, ltp, sl_trigger, sl_limit, target, target)
+        except Exception as exc:
+            return False, f"GTT modify failed: {exc} - old SL/target still active"
+        trade.stoploss = new_sl
+        if signal.target is not None:
+            trade.signal_target = signal.target
+        trade.sl_trigger, trade.target_price = sl_trigger, target
+        self.store.save(trade)
+        self._event("GTT_MODIFIED", trade, gtt_id=trade.gtt_id, sl_trigger=sl_trigger, sl_limit=sl_limit,
+                    target=target, ltp=ltp)
+        return True, f"GTT {trade.gtt_id} now: SL {sl_trigger} (limit {sl_limit}) / target {target}"
+
+    async def _replace_pending(self, old: Trade, new_price: float, signal=None) -> bool:
         """Cancel a not-yet-filled entry because a new price came for the same strike.
 
         Returns True when it is safe to place the new entry: the old one is cancelled
@@ -281,7 +426,7 @@ class TradeManager:
         the new signal becomes a second trade). Returns False if the state is unknown.
         """
         if old.status == Status.QUEUED:
-            self._finish(old, Status.REPLACED, f"new entry {new_price} received before market open")
+            self._finish(old, Status.REPLACED, self._change_note(old, signal, new_price))
             return True
 
         logger.info("[%s] New price %s for %s: cancelling pending entry %s @ %s", old.id, new_price,
@@ -307,7 +452,7 @@ class TradeManager:
                         logger.info("[%s] Old entry filled %s before the cancel; protecting it", old.id, filled)
                         await self._protect(old, filled, float(order.get("average_price") or 0))
                     else:
-                        self._finish(old, Status.REPLACED, f"replaced by new entry {new_price}")
+                        self._finish(old, Status.REPLACED, self._change_note(old, signal, new_price))
                     return True
             if loop.time() >= deadline:
                 return False
@@ -700,7 +845,14 @@ class TradeManager:
         rows = [t for t in self.store.trades.values() if t.created_at[:10] == today and self._mine(t)]
         if not rows:
             return "No trades today."
-        lines = [f"{t.id}  {t.tradingsymbol or t.signal_key:<22} {t.status:<13} fill={t.avg_fill_price} "
-                 f"exit={t.exit_price} pnl={t.pnl}" for t in rows]
-        total = sum(t.pnl or 0 for t in rows)
-        return "\n".join(lines + [f"Total realised P&L: {round(total, 2)}"])
+        lines = []
+        for t in rows:
+            if t.status == Status.CLOSED:
+                icon = "\U0001f7e2" if (t.pnl or 0) > 0 else "\U0001f534" if (t.pnl or 0) < 0 else "\u26aa"
+            else:
+                icon = {"NEEDS_REVIEW": "\U0001f6a8", "SKIPPED": "\u23ed", "NO_FILL": "\u2716\ufe0f",
+                        "REPLACED": "\u270f\ufe0f"}.get(t.status, "\u23f3")
+            pnl = f" {self._money(t.pnl)}" if t.pnl is not None else ""
+            lines.append(f"{icon} {t.tradingsymbol or t.signal_key} {t.status}"
+                         f"{f' {t.exit_reason}' if t.status == Status.CLOSED else ''}{pnl}  [{t.id}]")
+        return "\n".join(lines + [self._day_line()])
