@@ -18,6 +18,7 @@ Repeat signals for the same strike/type:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime as dt
 import logging
 import uuid
@@ -111,12 +112,17 @@ class TradeManager:
         today = now_ist().date().isoformat()
         closed = [t for t in self.store.trades.values()
                   if self._mine(t) and t.status == Status.CLOSED and (t.exited_at or t.created_at)[:10] == today]
-        pnls = [t.pnl for t in closed if t.pnl is not None]
+        calls: dict[str, float] = {}
+        for t in closed:
+            if t.pnl is not None:
+                key = t.group_id or t.id
+                calls[key] = calls.get(key, 0.0) + t.pnl
+        pnls = list(calls.values())
         by_index: dict[str, float] = {}
         for t in closed:
             if t.pnl is not None:
                 by_index[t.underlying] = round(by_index.get(t.underlying, 0.0) + t.pnl, 2)
-        return {"total": round(sum(pnls), 2), "trades": len(closed), "by_index": by_index,
+        return {"total": round(sum(pnls), 2), "trades": len(calls), "by_index": by_index,
                 "wins": sum(1 for p in pnls if p > 0), "losses": sum(1 for p in pnls if p <= 0)}
 
     def _day_line(self) -> str:
@@ -162,7 +168,60 @@ class TradeManager:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    @staticmethod
+    def _slice_label(trade: Trade) -> str:
+        return f" (slice {trade.slice_no}/{trade.slice_count})" if (trade.slice_count or 1) > 1 else ""
+
+    def _group(self, trade: Trade) -> list[Trade]:
+        if not trade.group_id:
+            return [trade]
+        return sorted((t for t in self.store.trades.values() if t.group_id == trade.group_id),
+                      key=lambda t: t.slice_no or 0)
+
+    def _group_closed(self, trade: Trade) -> None:
+        """All slices of a split call are finished: one combined result alert."""
+        members = self._group(trade)
+        if any(t.status in Status.ACTIVE for t in members):
+            return
+        closed = [t for t in members if t.status == Status.CLOSED and t.filled_quantity]
+        if not closed:
+            return
+        qty = sum(t.filled_quantity for t in closed)
+        entry = round(sum(t.avg_fill_price * t.filled_quantity for t in closed) / qty, 2)
+        priced = [t for t in closed if t.exit_price is not None]
+        exit_px = round(sum(t.exit_price * t.filled_quantity for t in priced) / sum(t.filled_quantity for t in priced), 2) \
+            if priced else None
+        pnl = round(sum(t.pnl or 0 for t in closed), 2)
+        labels = {t.exit_reason for t in closed}
+        if labels <= self.WIN_LABELS:
+            head = "\U0001f7e2\U0001f7e2\U0001f7e2 TARGET HIT \u2705"
+        elif labels <= self.LOSS_LABELS:
+            head = "\U0001f534\U0001f534\U0001f534 STOPLOSS HIT \u274c"
+        else:
+            head = "\u26aa TRADE CLOSED (mixed exits)"
+        lines = [self.index_tag(trade.underlying), f"{head}  [{self.s.trade_mode.upper()}]",
+                 f"{trade.tradingsymbol}  ({len(closed)} orders, {qty} qty)",
+                 f"Avg entry {entry} \u2192 Avg exit {exit_px}",
+                 f"Trade P&L: {self._money(pnl)}"]
+        review = [t for t in members if t.status == Status.NEEDS_REVIEW]
+        if review:
+            lines.append(f"\U0001f6a8 {len(review)} order(s) need review - check Kite")
+        lines.append(self._day_line())
+        text = "\n".join(lines)
+        logger.info("%s", text.replace("\n", " | "))
+        self._send(text, trade)
+
     def _alert(self, trade: Trade, status: str, note: str | None) -> None:
+        split = (trade.slice_count or 1) > 1
+        if split and status == Status.ENTRY_PENDING:
+            return  # one combined alert is sent after all slices are placed
+        if split and status == Status.REPLACED and trade.slice_no != 1:
+            return
+        if split and status == Status.CLOSED:
+            self._group_closed(trade)
+            return
+        if split and status in (Status.NO_FILL, Status.NEEDS_REVIEW, Status.SKIPPED):
+            self._group_closed(trade)   # may be the last slice to finish
         if status == Status.CLOSED:
             text = self._closed_text(trade)
             logger.info("%s", text.replace("\n", " | "))
@@ -171,7 +230,8 @@ class TradeManager:
         icon = {"NEEDS_REVIEW": "\U0001f6a8 ACTION NEEDED", "PROTECTED": "\U0001f6e1", "ENTRY_PENDING": "\u23f3",
                 "EXITING": "\u21a9\ufe0f", "SKIPPED": "\u23ed", "NO_FILL": "\u2716\ufe0f",
                 "REPLACED": "\u270f\ufe0f ORDER UPDATED"}.get(status, "")
-        parts = [f"{icon} [{self.s.trade_mode.upper()}] {trade.tradingsymbol or trade.signal_key}: {status}"]
+        parts = [f"{icon} [{self.s.trade_mode.upper()}] {trade.tradingsymbol or trade.signal_key}: {status}"
+                 f"{self._slice_label(trade)}"]
         if status == Status.ENTRY_PENDING:
             parts.append(f"BUY {trade.quantity} {trade.entry_order_type} trigger {trade.entry_trigger} "
                          f"limit {trade.entry_limit} | SL {trade.stoploss}"
@@ -279,7 +339,8 @@ class TradeManager:
                     sl_changed = abs(existing.stoploss - signal.stoploss) > 1e-6
                     tgt_changed = signal.target is not None and signal.target != existing.signal_target
                     if sl_changed or tgt_changed:
-                        await self._update_trade(existing, signal, signal_id)
+                        for i, t in enumerate(sorted(same, key=lambda t: t.slice_no or 0)):
+                            await self._update_trade(t, signal, signal_id, announce=(i == 0))
                         return None
                     current = (f"entry {existing.entry_trigger:g} | SL {existing.stoploss:g}"
                                + (f" | target {existing.signal_target:g}" if existing.signal_target else ""))
@@ -374,7 +435,7 @@ class TradeManager:
             changes.append(f"target {before} \u2192 {signal.target:g}")
         return "Updated: " + (", ".join(changes) if changes else "no change")
 
-    async def _update_trade(self, trade: Trade, signal, signal_id) -> None:
+    async def _update_trade(self, trade: Trade, signal, signal_id, announce: bool = True) -> None:
         """Same entry, new SL and/or target: update the existing trade instead of opening another."""
         note = self._change_note(trade, signal)
         mode = self.s.trade_mode.upper()
@@ -401,6 +462,11 @@ class TradeManager:
             self._send(text, trade)
             self._decide(signal_id, "UPDATE_IGNORED", f"trade {trade.status}", trade.id)
             return
+        if not announce:
+            self._event("TRADE_UPDATED", trade, change=note, applied=applied)
+            return
+        if (trade.slice_count or 1) > 1:
+            applied += f" (all {trade.slice_count} orders of this call)"
         text = (f"{self.index_tag(trade.underlying)}\n"
                 f"\u270f\ufe0f ORDER UPDATED  [{mode}] {trade.tradingsymbol or trade.signal_key} ({trade.status})\n"
                 f"Call: {self._call_text(signal)}\n{note}\n{applied}")
@@ -563,11 +629,42 @@ class TradeManager:
             order_type, trigger_price = "SL", trigger
             limit = inst.round_up(trigger + p.entry_limit_buffer)
 
-        # 3. Place the entry
+        # 3. Place the entry - split into several orders if above the exchange freeze limit
+        lots = [p.lots_per_trade]
+        if p.max_lots_per_order and p.lots_per_trade > p.max_lots_per_order:
+            full, rest = divmod(p.lots_per_trade, p.max_lots_per_order)
+            lots = [p.max_lots_per_order] * full + ([rest] if rest else [])
+        if len(lots) == 1:
+            await self._place_entry(trade, inst, quantity, p.lots_per_trade, order_type, limit, trigger_price, ltp)
+            return
+
+        slices = [trade]
+        trade.group_id, trade.slice_no, trade.slice_count = trade.id, 1, len(lots)
+        for i in range(2, len(lots) + 1):
+            child = dataclasses.replace(trade, id=uuid.uuid4().hex[:12], slice_no=i, entry_order_id=None)
+            slices.append(child)
+        logger.info("[%s] %d lots is above the freeze limit of %d: splitting into %d orders (%s lots)",
+                    trade.id, p.lots_per_trade, p.max_lots_per_order, len(lots), " + ".join(map(str, lots)))
+        for t, n in zip(slices, lots):
+            t.quantity = n * inst.lot_size
+            self.store.save(t)
+            await self._place_entry(t, inst, t.quantity, n, order_type, limit, trigger_price, ltp)
+        placed = [t for t in slices if t.status == Status.ENTRY_PENDING]
+        if placed:
+            how = "market (LIMIT " + f"{limit})" if order_type == "LIMIT" else f"SL trigger {trigger_price} limit {limit}"
+            self._send(
+                f"\u23f3 [{self.s.trade_mode.upper()}] {trade.tradingsymbol}: ENTRY_PENDING\n"
+                f"BUY {sum(t.quantity for t in placed)} qty = {sum(lots[t.slice_no - 1] for t in placed)} lots "
+                f"in {len(placed)} orders ({' + '.join(str(lots[t.slice_no - 1]) for t in placed)} lots)\n"
+                f"{how} | SL {trade.stoploss}" + (f" | target {trade.signal_target}" if trade.signal_target else ""),
+                trade)
+
+    async def _place_entry(self, trade: Trade, inst: Instrument, quantity: int, lots: int, order_type: str,
+                           limit: float, trigger_price: float | None, ltp: float | None) -> None:
         trade.entry_order_type, trade.entry_limit = order_type, limit
         trade.entry_placed_at = now_ist().isoformat(timespec="seconds")
-        logger.info("[%s] Entry: BUY %s %s qty=%s (%d lot x %d) trigger=%s limit=%s product=%s LTP=%s",
-                    trade.id, order_type, inst.key, quantity, p.lots_per_trade, inst.lot_size,
+        logger.info("[%s] Entry: BUY %s %s qty=%s (%d lot x %d)%s trigger=%s limit=%s product=%s LTP=%s",
+                    trade.id, order_type, inst.key, quantity, lots, inst.lot_size, self._slice_label(trade),
                     trigger_price, limit, self.s.order_product, ltp)
         try:
             order_id = await asyncio.to_thread(
@@ -879,6 +976,6 @@ class TradeManager:
                 icon = {"NEEDS_REVIEW": "\U0001f6a8", "SKIPPED": "\u23ed", "NO_FILL": "\u2716\ufe0f",
                         "REPLACED": "\u270f\ufe0f"}.get(t.status, "\u23f3")
             pnl = f" {self._money(t.pnl)}" if t.pnl is not None else ""
-            lines.append(f"{self.index_tag(t.underlying)} {icon} {t.tradingsymbol or t.signal_key} {t.status}"
+            lines.append(f"{self.index_tag(t.underlying)} {icon} {t.tradingsymbol or t.signal_key}{self._slice_label(t)} {t.status}"
                          f"{f' {t.exit_reason}' if t.status == Status.CLOSED else ''}{pnl}  [{t.id}]")
         return "\n".join(lines + [self._day_line()])

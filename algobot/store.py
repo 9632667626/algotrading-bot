@@ -46,6 +46,9 @@ class Trade:
     stoploss: float
     mode: str
     signal_id: int | None = None
+    group_id: str | None = None           # set when one call is split into several orders (freeze limit)
+    slice_no: int | None = None
+    slice_count: int | None = None
     signal_target: float | None = None
     target_source: str | None = None      # "message" or "fill+N"
     status: str = Status.QUEUED

@@ -64,6 +64,14 @@ exits on BFO. NIFTY and SENSEX calls can run at the same time. Any trade setting
 SENSEX by prefixing it, e.g. `SENSEX_TARGET_POINTS=20` (see `bot_settings.example`). Your Zerodha account
 needs the BSE F&O segment enabled.
 
+## Large orders (above the exchange freeze limit)
+
+One order can be at most 27 lots for NIFTY and 50 lots for SENSEX (exchange freeze limits). If
+`LOTS_PER_TRADE` is bigger, the bot splits the call into several identical orders, e.g. NIFTY 60 lots →
+27 + 27 + 6. Each order gets its own GTT (so exits are also within the limit) and its own exit
+tracking/chase. You get one ⏳ entry alert and one 🟢/🔴 result alert with the combined P&L; SL/target
+updates and entry changes apply to all orders of the call. Calls within the limit work exactly as before.
+
 ## Database (`data/algobot.db`, SQLite)
 
 All database code is in `algobot/db.py`; the trading logic has no SQL.

@@ -953,3 +953,129 @@ def test_index_tags_on_alerts_summary_and_report(clock, tmp_path, monkeypatch, s
     assert "\U0001f537 NIFTY \U0001f7e2" in summary and "\U0001f536 SENSEX \U0001f534" in summary
     rep = Reports(mgr.store.db, "live").text(30)
     assert "By index" in rep and "\U0001f536 SENSEX" in rep
+
+
+# ----------------------------------------------------------------- freeze-limit slicing
+def _big(settings, monkeypatch, tmp_path, **env):
+    for k, v in env.items():
+        monkeypatch.setenv(k, str(v))
+    return load_settings(tmp_path / "none.env")
+
+
+def _exit_slice(fake, mgr, t, oid, price):
+    fake.add_order(oid, "OPEN", sym=t.tradingsymbol)
+    fake.sym_exchange[t.tradingsymbol] = t.exchange
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": oid}}}]}
+    original = mgr.broker.gtt_status
+    mgr.broker.gtt_status = lambda gid, _t=t: (original(gid) if gid == _t.gtt_id else {"status": "active"})
+    run(mgr._check_gtts())
+    mgr.broker.gtt_status = original
+    fake.fill(oid, t.filled_quantity, price)
+    run(mgr._check_exits())
+
+
+def test_within_freeze_limit_is_one_order(clock, settings, monkeypatch, tmp_path):
+    s2 = _big(settings, monkeypatch, tmp_path, LOTS_PER_TRADE=27)
+    fake = FakeKite()
+    mgr = make(s2, fake)
+    t = run(mgr.handle_message(SIG.format(180)))
+    assert len(fake.placed) == 1 and fake.placed[0]["quantity"] == 27 * 75 and t.group_id is None
+
+
+def test_nifty_60_lots_split_27_27_6_and_combined_result(clock, settings, monkeypatch, tmp_path):
+    s2 = _big(settings, monkeypatch, tmp_path, LOTS_PER_TRADE=60)
+    fake = FakeKite()
+    mgr = make(s2, fake)
+    sent = _alerts(mgr)
+
+    async def go():
+        t = await mgr.handle_message(SIG.format(180), "n:1")
+        await asyncio.sleep(0)
+        return t
+    first = run(go())
+    assert [p["quantity"] for p in fake.placed] == [27 * 75, 27 * 75, 6 * 75]
+    assert all(p["trigger_price"] == 180 and p["price"] == 182 for p in fake.placed)   # buffer 2 in tests
+    assert len({p["tag"] for p in fake.placed}) == 3
+    entry_alerts = [m for m in sent if "ENTRY_PENDING" in m]
+    assert len(entry_alerts) == 1 and "60 lots in 3 orders (27 + 27 + 6 lots)" in entry_alerts[0]
+    slices = mgr._group(first)
+    assert [t.slice_no for t in slices] == [1, 2, 3] and {t.group_id for t in slices} == {first.id}
+
+    for t in slices:
+        fake.fill(t.entry_order_id, t.quantity, 181)
+    fake.ltp_value = 182
+    run(mgr._check_entries())
+    assert [g["orders"][0]["quantity"] for g in fake.gtts] == [27 * 75, 27 * 75, 6 * 75]
+    slices = mgr._group(first)
+    for i, t in enumerate(slices):
+        _exit_slice(fake, mgr, t, f"x{i}", 191)
+    run(asyncio.sleep(0))
+    closed = [m for m in sent if "TARGET HIT" in m]
+    assert len(closed) == 1 and "(3 orders, 4500 qty)" in closed[0] and "+\u20b945,000.00" in closed[0]
+    assert "1 closed: 1W / 0L" in closed[0]
+    assert mgr.day_pnl()["trades"] == 1
+
+
+def test_sensex_120_lots_split_50_50_20_on_bfo(clock, settings, monkeypatch, tmp_path):
+    s2 = _big(settings, monkeypatch, tmp_path, SENSEX_LOTS_PER_TRADE=120)
+    fake = _sensex_fake()
+    mgr = make(s2, fake)
+    run(mgr.handle_message("Sensex 85000CE Good Above @ 250 Sl : 230"))
+    assert [p["quantity"] for p in fake.placed] == [1000, 1000, 400]
+    assert all(p["exchange"] == "BFO" for p in fake.placed)
+
+
+def test_split_call_sl_update_applies_to_all_slices_with_one_alert(clock, settings, monkeypatch, tmp_path):
+    s2 = _big(settings, monkeypatch, tmp_path, LOTS_PER_TRADE=30)
+    fake = FakeKite()
+    mgr = make(s2, fake)
+    sent = _alerts(mgr)
+
+    async def go():
+        t = await mgr.handle_message(SIG.format(180), 1)
+        await mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 165", 2)
+        await asyncio.sleep(0)
+        return t
+    t = run(go())
+    assert [x.stoploss for x in mgr._group(t)] == [165, 165]
+    upd = [m for m in sent if "ORDER UPDATED" in m]
+    assert len(upd) == 1 and "all 2 orders" in upd[0]
+
+
+def test_split_call_new_entry_replaces_all_slices(clock, settings, monkeypatch, tmp_path):
+    s2 = _big(settings, monkeypatch, tmp_path, LOTS_PER_TRADE=30)
+    fake = FakeKite()
+    mgr = make(s2, fake)
+    t = run(mgr.handle_message(SIG.format(180), 1))
+    first_ids = [x.entry_order_id for x in mgr._group(t)]
+    run(mgr.handle_message(SIG.format(185), 2))
+    assert sorted(fake.cancelled) == sorted(first_ids)
+    assert all(x.status == Status.REPLACED for x in mgr._group(t))
+    assert [p["trigger_price"] for p in fake.placed[-2:]] == [185, 185]
+
+
+def test_split_call_partial_slices_and_mixed_exits(clock, settings, monkeypatch, tmp_path):
+    s2 = _big(settings, monkeypatch, tmp_path, LOTS_PER_TRADE=30)
+    fake = FakeKite()
+    mgr = make(s2, fake)
+    sent = _alerts(mgr)
+    t = run(mgr.handle_message(SIG.format(180)))
+    s1, s2_ = mgr._group(t)
+    fake.fill(s1.entry_order_id, s1.quantity, 181)
+    fake.ltp_value = 182
+    run(mgr._check_entries())                       # slice 1 protected, slice 2 still waiting
+    clock.now = clock.now.replace(hour=15, minute=15)
+    run(mgr._check_entries())
+    run(mgr._check_entries())                       # slice 2 cancelled at cutoff
+    assert mgr.store.trades[s2_.id].status == Status.NO_FILL
+    assert not [m for m in sent if "TARGET HIT" in m or "STOPLOSS HIT" in m]   # slice 1 still open
+    _exit_slice(fake, mgr, mgr.store.trades[s1.id], "y1", 157)
+    run(asyncio.sleep(0))
+    closed = [m for m in sent if "STOPLOSS HIT" in m]
+    assert len(closed) == 1 and "(1 orders, 2025 qty)" in closed[0]
+
+
+def test_freeze_defaults(tmp_path, monkeypatch, settings):
+    s2 = load_settings(tmp_path / "none.env")
+    assert s2.for_underlying("NIFTY").max_lots_per_order == 27
+    assert s2.for_underlying("SENSEX").max_lots_per_order == 50

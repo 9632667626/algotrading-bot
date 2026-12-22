@@ -296,14 +296,16 @@ class Reports:
         q = self.db.query
         lines = [f"=== {self.mode.upper()} report: last {days} day(s), since {since} ==="]
 
-        daily = q("""
+        calls = """(SELECT COALESCE(group_id, id) AS call_id, MIN(created_at) AS created_at, MIN(underlying) AS underlying,
+                           SUM(pnl) AS pnl FROM trades WHERE mode=? AND status='CLOSED' AND created_at >= ?
+                           GROUP BY call_id)"""
+        daily = q(f"""
             SELECT substr(created_at, 1, 10) AS day,
                    COUNT(*) AS trades,
                    SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
                    SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END) AS losses,
                    ROUND(COALESCE(SUM(pnl), 0), 2) AS pnl
-            FROM trades WHERE mode=? AND status='CLOSED' AND created_at >= ?
-            GROUP BY day ORDER BY day""", (self.mode, since))
+            FROM {calls} GROUP BY day ORDER BY day""", (self.mode, since))
         lines.append("\nDaily P&L (closed trades)")
         if not daily:
             lines.append("  no closed trades")
@@ -317,11 +319,10 @@ class Reports:
             lines.append(f"  TOTAL       trades {total_trades:>3}  win rate {100 * total_wins / total_trades:.0f}%"
                          f"  P&L {round(total_pnl, 2)}")
 
-        by_index = q("""SELECT underlying, COUNT(*) AS trades,
+        by_index = q(f"""SELECT underlying, COUNT(*) AS trades,
                            SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
                            ROUND(COALESCE(SUM(pnl), 0), 2) AS pnl
-                        FROM trades WHERE mode=? AND status='CLOSED' AND created_at >= ?
-                        GROUP BY underlying ORDER BY underlying""", (self.mode, since))
+                        FROM {calls} GROUP BY underlying ORDER BY underlying""", (self.mode, since))
         if by_index:
             tags = {"NIFTY": "\U0001f537 NIFTY", "SENSEX": "\U0001f536 SENSEX"}
             lines.append("\nBy index")

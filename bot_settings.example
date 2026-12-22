@@ -89,6 +89,11 @@ EXIT_FILL_TIMEOUT_SECONDS=60
 # SENSEX_TARGET_POINTS=10
 # SENSEX_MAX_CHASE_POINTS=10
 # SENSEX_LOTS_PER_TRADE=1
+# Exchange freeze limit in lots (max lots in ONE order). Calls with more lots are split into several
+# orders (e.g. NIFTY 60 lots -> 27 + 27 + 6), each with its own GTT, tracked and reported as one call.
+# Built-in defaults: NIFTY 27, SENSEX 50. Change only if the exchange changes its freeze limit.
+# NIFTY_MAX_LOTS_PER_ORDER=27
+# SENSEX_MAX_LOTS_PER_ORDER=50
 
 # ---- Alerts ----------------------------------------------------------
 # Telegram messages for entry placed, filled + GTT, exited (with P&L), skipped, NEEDS_REVIEW
