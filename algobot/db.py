@@ -229,6 +229,12 @@ class SignalRepository:
             c.execute("UPDATE signals SET decision=?, decision_reason=?, trade_id=COALESCE(?, trade_id) WHERE id=?",
                       (decision, reason, trade_id, signal_id))
 
+    def key_of_message(self, message_ref: str) -> str | None:
+        """The call (e.g. NIFTY25650CE) that a Telegram message was about."""
+        rows = self.db.query("""SELECT underlying || strike || option_type AS k FROM signals
+                                WHERE mode=? AND message_ref=? AND parsed_ok=1""", (self.mode, message_ref))
+        return rows[0]["k"] if rows else None
+
     def get(self, signal_id: int) -> sqlite3.Row | None:
         rows = self.db.query("SELECT * FROM signals WHERE id=?", (signal_id,))
         return rows[0] if rows else None

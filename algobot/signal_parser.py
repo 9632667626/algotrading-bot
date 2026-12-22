@@ -106,3 +106,32 @@ def parse_signal(text: str | None) -> Signal | None:
     if signal.target is not None and signal.target <= signal.entry_trigger:
         signal = Signal(**{**signal.__dict__, "target": None})
     return signal
+
+
+# "Risky Exit Now @ 160", "Risky Exit Now @160", "Exit now", "Nifty 25650CE Risky exit now @ 160".
+# The line has to START with it (after an optional call name), so "don't exit now" or "risky exit done" don't match.
+_EXIT_RE = re.compile(
+    r"^[^\w\n]*(?:(?:bank\s*nifty|fin\s*nifty|midcp\s*nifty|nifty|sensex|bankex)\s*-?\s*\d{3,6}\s*(?:ce|pe)\b[^\w\n]*)?"
+    r"(?:(?:risky\s+)?exit\s*now\b|risky\s+exit\b(?=\s*(?:@|at\b)))"
+    r"(?:\s*(?:@|at|:|-)?\s*" + _NUM + r")?",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+@dataclass(frozen=True)
+class ExitCall:
+    price: float | None         # price in the message, used to tell which call is meant
+    key: str | None             # the call, if the message names it
+
+
+def parse_exit(text: str | None) -> ExitCall | None:
+    """An instruction from the channel to get out of the running call now."""
+    m = _EXIT_RE.search(text or "")
+    if not m:
+        return None
+    named = _INSTRUMENT_RE.search(text)
+    key = None
+    if named:
+        underlying = _UNDERLYINGS[re.sub(r"\s+", "", named.group(1)).upper()]
+        key = f"{underlying}{int(named.group(2))}{named.group(3).upper()}"
+    return ExitCall(price=float(m.group(1).replace(",", "")) if m.group(1) else None, key=key)

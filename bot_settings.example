@@ -111,6 +111,13 @@ TELEGRAM_ALERTS=true
 # MAX_QTY_PER_ORDER=1800
 POLL_INTERVAL_SECONDS=2
 
+# ---- Exit messages ---------------------------------------------------
+# "Risky Exit Now @ 160" from the channel: sell the running call at the current price
+# EXIT_ON_MESSAGE=true
+# Sells at the current price. This is only how far below it the order may still fill if the price drops in
+# that moment. 0 = never below the price just read, but then it may not fill in a falling market.
+# EXIT_MESSAGE_BUFFER=2
+
 # ---- Premium tracking ------------------------------------------------
 # Records how high EVERY call goes before it falls to its SL, bought or not, also after the target was
 # hit and the trade closed (ends at MARKET_CLOSE if the SL is never hit). Reads prices only.

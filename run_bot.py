@@ -194,9 +194,9 @@ async def run(settings) -> int:
         if "manager" in holder:
             holder["manager"].notifier = fn
 
-    async def on_message(text, ref):
+    async def on_message(text, ref, reply_ref=None):
         await ready.wait()            # messages that arrive during login are handled once trading starts
-        await holder["manager"].handle_message(text, ref)
+        await holder["manager"].handle_message(text, ref, reply_ref)
 
     # Telegram first, so the login link can be sent to you.
     listener = asyncio.create_task(run_listener(settings, on_message, set_notifier))

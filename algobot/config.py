@@ -122,6 +122,8 @@ class Settings:
     poll_interval_seconds: float
     min_lots_per_trade: int = 1        # funds cover fewer lots than this: skip the call
     funds_reserve: float = 0.0         # rupees to always leave unused in the account
+    exit_on_message: bool = True       # "Risky Exit Now @ 160" from the channel: sell at the current price
+    exit_message_buffer: float = 2.0   # lowest price accepted = current price - this; fills at the best price
     track_premium: bool = True         # record how high each call goes before its SL (reads prices only)
     premium_track_seconds: float = 5.0
     paper_funds: float | None = None   # paper mode: simulated balance (None = unlimited)
@@ -155,6 +157,8 @@ class Settings:
             problems.append("LOTS_PER_TRADE must be at least 1")
         if not 1 <= self.min_lots_per_trade <= max(1, self.lots_per_trade):
             problems.append("MIN_LOTS_PER_TRADE must be between 1 and LOTS_PER_TRADE")
+        if self.exit_message_buffer < 0:
+            problems.append("EXIT_MESSAGE_BUFFER cannot be negative")
         if self.premium_track_seconds < 1:
             problems.append("PREMIUM_TRACK_SECONDS must be at least 1")
         if self.funds_reserve < 0:
@@ -274,6 +278,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
         poll_interval_seconds=_float("POLL_INTERVAL_SECONDS", 2.0),
         min_lots_per_trade=_int("MIN_LOTS_PER_TRADE", 1),
         funds_reserve=_float("FUNDS_RESERVE", 0.0),
+        exit_on_message=_bool("EXIT_ON_MESSAGE", True),
+        exit_message_buffer=_float("EXIT_MESSAGE_BUFFER", 2.0),
         track_premium=_bool("TRACK_PREMIUM", True),
         premium_track_seconds=_float("PREMIUM_TRACK_SECONDS", 5.0),
         paper_funds=_float("PAPER_FUNDS", 0.0) or None,

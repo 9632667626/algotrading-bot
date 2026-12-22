@@ -166,6 +166,10 @@ class KiteBroker:
             orders=[dict(leg, price=sl_limit), dict(leg, price=target_limit)],
         )
 
+    def delete_gtt(self, gtt_id: str) -> None:
+        logger.info("Kite delete_gtt %s", gtt_id)
+        self.kite.delete_gtt(int(gtt_id))
+
     def positions(self) -> list[dict]:
         """Net positions: dicts with tradingsymbol, exchange, product, quantity."""
         return self.kite.positions().get("net", [])
@@ -253,14 +257,20 @@ class PaperBroker:
         return oid
 
     def place_exit_now(self, inst, quantity, product, price, tag) -> str:
+        fill = price
+        if self.market:
+            try:
+                fill = max(price, self.ltp(inst))      # like Kite: a sell limit fills at the better market price
+            except Exception:
+                logger.warning("[PAPER] no price for the exit of %s; using its limit", inst.key)
         with self._lock:
             oid = self._new_id("PAPERX")
             self._orders[oid] = dict(
                 order_id=oid, inst=inst, side="SELL", quantity=quantity, order_type="LIMIT",
                 price=price, trigger_price=None, status="COMPLETE", filled_quantity=quantity,
-                pending_quantity=0, average_price=price, status_message=None,
+                pending_quantity=0, average_price=fill, status_message=None,
             )
-        logger.info("[PAPER] Immediate exit %s SELL %s qty=%s @ %s", oid, inst.key, quantity, price)
+        logger.info("[PAPER] Immediate exit %s SELL %s qty=%s @ %s", oid, inst.key, quantity, fill)
         return oid
 
     def _simulate(self) -> None:
@@ -351,6 +361,13 @@ class PaperBroker:
                        target_limit=target_limit)
         logger.info("[PAPER] GTT %s modified: SL %s (limit %s) / target %s", gtt_id, sl_trigger, sl_limit,
                     target_trigger)
+
+    def delete_gtt(self, gtt_id: str) -> None:
+        with self._lock:
+            gtt = self._gtts[gtt_id]
+            if gtt["status"] != "active":
+                raise BrokerError(f"GTT {gtt_id} is {gtt['status']}")
+            gtt["status"] = "deleted"
 
     def positions(self) -> list[dict]:
         with self._lock:

@@ -357,6 +357,8 @@ class PremiumTracker:
                  else f"Not bought, entry at {row['start_price']:g}"]
         if row["target_hit"] == "YES":
             parts.append(f"target {row['target']:g} hit at {row['target_hit_at'][:5]}")
+        if row["exit_reason"] == "EXIT_MESSAGE":
+            parts.append(f"exited at {row['exit_price']:g} on the channel's message at {row['exited_at'][:5]}")
         parts.append(f"highest {row['highest_premium']:g} ({row['highest_points']:+g} points) at {row['highest_at'][:5]}")
         parts.append({SL_HIT: f"then hit SL {row['stoploss']:g} at {(row['ended_at'] or '')[:5]}",
                       MARKET_CLOSE: "SL not hit by market close",

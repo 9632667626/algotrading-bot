@@ -90,7 +90,8 @@ async def run_user_listener(s: Settings, on_message: Handler, set_notifier: Noti
         text = event.raw_text or ""
         logger.info("Telegram message %s: %s", event.id, text.replace("\n", " | ")[:200])
         try:
-            await on_message(text, f"{event.chat_id}:{event.id}")
+            reply = event.message.reply_to_msg_id
+            await on_message(text, f"{event.chat_id}:{event.id}", f"{event.chat_id}:{reply}" if reply else None)
         except Exception:
             logger.exception("Error while handling Telegram message %s", event.id)
 
@@ -135,7 +136,8 @@ async def run_bot_listener(s: Settings, on_message: Handler, set_notifier: Notif
             return
         text = msg.text or msg.caption or ""
         logger.info("Telegram message %s: %s", msg.message_id, text.replace("\n", " | ")[:200])
-        await on_message(text, f"{chat.id}:{msg.message_id}")
+        reply = msg.reply_to_message
+        await on_message(text, f"{chat.id}:{msg.message_id}", f"{chat.id}:{reply.message_id}" if reply else None)
 
     app = Application.builder().token(s.telegram_bot_token).build()
     app.add_handler(MessageHandler(filters.ALL, _receive))

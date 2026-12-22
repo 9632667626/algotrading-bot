@@ -14,6 +14,9 @@ Repeat signals for the same strike/type:
   * new price, earlier entry still pending -> old entry cancelled, new one placed
   * new price, earlier trade already filled -> taken as a second trade
 
+"Risky Exit Now @ 160" from the channel: remove the GTT and sell the call it is about at the current price.
+If it isn't clear which call is meant, nothing is sold and you get an alert.
+
 Funds: not enough for LOTS_PER_TRADE -> buy as many lots as the free funds cover.
 """
 
@@ -28,13 +31,14 @@ import uuid
 from .brokers import TERMINAL, PaperBroker
 from .config import EXCHANGE_FOR_DEFAULT_TICK, Settings, now_ist
 from .instruments import EXCHANGE_FOR, Instrument, InstrumentResolver
-from .signal_parser import parse_signal
+from .signal_parser import ExitCall, parse_exit, parse_signal
 from .store import Status, Trade
 
 logger = logging.getLogger(__name__)
 
 GTT_CHECK_EVERY_SECONDS = 15
 REPLACE_CANCEL_WAIT_SECONDS = 10
+EXIT_MESSAGE_REASON = "exit message from channel"
 FUNDS_REFRESH_TRIES = 4             # Kite can take a moment to free the money of a cancelled order
 
 
@@ -54,6 +58,7 @@ class TradeManager:
         self._monitor_task: asyncio.Task | None = None
         self._stopping = False
         self._signal_lock = asyncio.Lock()
+        self._busy: set[str] = set()    # trades being cancelled/exited right now: the monitor leaves them alone
         self._cancelled_entry = False   # an entry was just cancelled: Kite may still show its money as used
         self._last_gtt_check = 0.0
         # Set by the Telegram listener once logged in: async fn(text) that sends you a message.
@@ -142,6 +147,8 @@ class TradeManager:
             head = "\U0001f7e2\U0001f7e2\U0001f7e2 TARGET HIT \u2705"
         elif label in self.LOSS_LABELS:
             head = "\U0001f534\U0001f534\U0001f534 STOPLOSS HIT \u274c"
+        elif label == "EXIT_MESSAGE":
+            head = "\U0001f6aa EXITED ON CHANNEL MESSAGE"
         else:
             head = "\u26aa TRADE CLOSED"
         pts = f"{trade.pnl_points:+.2f} pts x {trade.filled_quantity}" if trade.pnl_points is not None else ""
@@ -201,6 +208,8 @@ class TradeManager:
             head = "\U0001f7e2\U0001f7e2\U0001f7e2 TARGET HIT \u2705"
         elif labels <= self.LOSS_LABELS:
             head = "\U0001f534\U0001f534\U0001f534 STOPLOSS HIT \u274c"
+        elif labels == {"EXIT_MESSAGE"}:
+            head = "\U0001f6aa EXITED ON CHANNEL MESSAGE"
         else:
             head = "\u26aa TRADE CLOSED (mixed exits)"
         lines = [self.index_tag(trade.underlying), f"{head}  [{self.s.trade_mode.upper()}]",
@@ -307,7 +316,7 @@ class TradeManager:
                 logger.info("[%s] Resuming %s (%s)", trade.id, trade.signal_key, trade.status)
 
     # ------------------------------------------------------------------ signals
-    async def handle_message(self, text: str, message_id=None) -> Trade | None:
+    async def handle_message(self, text: str, message_id=None, reply_to=None) -> Trade | None:
         message_ref = None if message_id is None else str(message_id)
         if message_ref is not None:
             if message_ref in self._seen_messages:
@@ -322,6 +331,12 @@ class TradeManager:
             if signal_id is None:
                 logger.warning("Telegram message %s was already processed earlier; ignored", message_ref)
                 return None
+
+        exit_call = parse_exit(text) if self.s.exit_on_message else None
+        if exit_call is not None:
+            async with self._signal_lock:
+                await self._handle_exit_message(exit_call, text, signal_id, message_ref, reply_to)
+            return None
 
         signal = parse_signal(text)
         if signal is None:
@@ -511,6 +526,13 @@ class TradeManager:
         return True, f"GTT {trade.gtt_id} now: SL {sl_trigger} (limit {sl_limit}) / target {target}"
 
     async def _replace_pending(self, old: Trade, new_price: float, signal=None) -> bool:
+        self._busy.add(old.id)     # so the monitor can't handle the same fill a second time
+        try:
+            return await self._replace_pending_now(old, new_price, signal)
+        finally:
+            self._busy.discard(old.id)
+
+    async def _replace_pending_now(self, old: Trade, new_price: float, signal=None) -> bool:
         """Cancel a not-yet-filled entry because a new price came for the same strike.
 
         Returns True when it is safe to place the new entry: the old one is cancelled
@@ -748,6 +770,250 @@ class TradeManager:
         self._finish(trade, Status.ENTRY_PENDING, self._reduced_note(trade, lots))
         logger.info("[%s] Entry order id %s", trade.id, order_id)
 
+    # ------------------------------------------------------------------ "Risky Exit Now @ 160"
+    async def _handle_exit_message(self, call: ExitCall, text: str, signal_id, message_ref, reply_to) -> None:
+        """Sell the call the message is about at the current price. If it isn't clear which call is
+        meant, nothing is sold, its SL/target stay active, and you get an alert."""
+        def done(decision: str, message: str, trade: Trade | None = None) -> None:
+            logger.warning("Exit message %r: %s", text[:80], message)
+            self._decide(signal_id, decision, message, trade.id if trade else None)
+            tag = self.index_tag(trade.underlying) + "\n" if trade else ""
+            self._send(f"{tag}\U0001f6aa EXIT MESSAGE  [{self.s.trade_mode.upper()}]\n{text.strip()[:120]}\n{message}", trade)
+
+        now = now_ist()
+        chat = message_ref.rsplit(":", 1)[0] if message_ref and ":" in message_ref else None
+        orders = {}
+        if any(self._mine(t) and t.status == Status.ENTRY_PENDING for t in self.store.active()):
+            try:
+                orders = {str(o["order_id"]): o for o in await asyncio.to_thread(self.broker.orders)}
+            except Exception:
+                logger.warning("Could not read orders for the exit message", exc_info=True)
+
+        def running(t: Trade) -> bool:
+            if chat and t.telegram_message_id and ":" in t.telegram_message_id \
+                    and t.telegram_message_id.rsplit(":", 1)[0] != chat:
+                return False                                   # a call from another channel
+            if t.status == Status.ENTRY_PENDING:               # entry reached, but not (fully) bought yet
+                o = orders.get(str(t.entry_order_id)) or {}
+                return str(o.get("status", "")).upper() == "OPEN" or int(o.get("filled_quantity") or 0) > 0
+            return t.status in Status.IN_POSITION
+
+        calls: dict[str, list[Trade]] = {}
+        for t in self.store.active():
+            if self._mine(t) and running(t):
+                calls.setdefault(t.signal_key, []).append(t)
+        if not calls:
+            done("EXIT_NO_TRADE", "No running trade, nothing to exit.")
+            return
+        if not self.s.market_open <= now.time() < self.s.market_close:
+            done("EXIT_IGNORED", "Market is closed. SL and target stay active.")
+            return
+
+        prices = await self._prices({k: v[0] for k, v in calls.items()})
+        key, problem = self._which_call(call, calls, prices, reply_to)
+        if key is None:
+            first = next(iter(calls.values()))[0]
+            held = ", ".join(f"{self._call_name(v[0])} (now {prices.get(k) or '?'})" for k, v in calls.items())
+            done("EXIT_UNCLEAR", f"\U0001f6a8 NOT SOLD: {problem}\nRunning: {held}\nSL and target are still active. "
+                                 "Exit in Kite yourself if you want to get out.", first)
+            return
+        members = calls[key]
+        todo = [t for t in members if t.status != Status.EXITING]
+        if not todo:
+            done("EXIT_ALREADY", f"{self._call_name(members[0])} is already being sold.", members[0])
+            return
+        ltp = prices.get(key) or call.price
+        if not ltp:
+            done("EXIT_UNCLEAR", f"\U0001f6a8 NOT SOLD: no price for {self._call_name(todo[0])}. "
+                                 "SL and target are still active.", todo[0])
+            return
+        done("EXIT_SIGNAL", f"Selling {self._call_name(todo[0])} at the current price (about {ltp:g}).", todo[0])
+        await asyncio.gather(*(self._exit_now(t, ltp) for t in todo))
+
+    @staticmethod
+    def _call_name(t: Trade) -> str:
+        return f"{t.underlying} {t.strike} {t.option_type}"
+
+    async def _prices(self, trades: dict[str, Trade]) -> dict[str, float]:
+        if self._offline_paper:
+            return {k: t.avg_fill_price for k, t in trades.items() if t.avg_fill_price}
+        insts = {k: self._instrument(t) for k, t in trades.items()}
+        try:
+            quotes = await asyncio.to_thread(self.broker.day_quotes, list(insts.values()))
+            return {k: quotes[i.key]["ltp"] for k, i in insts.items() if i.key in quotes}
+        except Exception as exc:
+            logger.warning("Could not read quotes (%s); trying last prices", exc)
+        out = {}
+        for k, inst in insts.items():
+            try:
+                out[k] = await asyncio.to_thread(self.broker.ltp, inst)
+            except Exception:
+                logger.warning("No price for %s", inst.key, exc_info=True)
+        return out
+
+    def _which_call(self, call: ExitCall, calls: dict[str, list[Trade]], prices: dict[str, float],
+                    reply_to: str | None) -> tuple[str | None, str]:
+        """(call to sell, '') or (None, why it isn't clear)."""
+        named = call.key
+        if named is None and reply_to and self.signals is not None:
+            named = self.signals.key_of_message(reply_to)      # the message is a reply to the call itself
+        if named is not None:
+            return (named, "") if named in calls else (None, f"the message is about {named}, which isn't running.")
+        if len(calls) == 1:
+            return next(iter(calls)), ""       # an exit message is always for the call that is live in the account
+        if call.price is None:
+            return None, "the message has no price and more than one call is running."
+        near = max(10.0, 0.10 * call.price)
+        gaps = sorted((abs(p - call.price), k) for k, p in prices.items())
+        close = [(g, k) for g, k in gaps if g <= near]
+        if not close:
+            return None, f"more than one call is running and none is near {call.price:g}."
+        if len(close) > 1 and close[1][0] - close[0][0] < 3:
+            return None, f"two running calls are near {call.price:g}."
+        return close[0][1], ""
+
+    async def _exit_now(self, trade: Trade, ltp: float) -> None:
+        self._busy.add(trade.id)          # the monitor must not react to the GTT we delete here
+        try:
+            await self._exit_now_locked(trade, ltp)
+        except Exception as exc:
+            logger.exception("[%s] exit on message failed", trade.id)
+            self._finish(trade, Status.NEEDS_REVIEW, f"exit on channel message failed: {exc} - CHECK KITE NOW",
+                         logging.CRITICAL)
+        finally:
+            self._busy.discard(trade.id)
+
+    async def _exit_now_locked(self, trade: Trade, ltp: float) -> None:
+        inst = self._instrument(trade)
+        if trade.status == Status.ENTRY_PENDING and not await self._stop_entry(trade):
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + REPLACE_CANCEL_WAIT_SECONDS
+        while trade.status == Status.PROTECTING and loop.time() < deadline:
+            await asyncio.sleep(0.2)      # its GTT is being placed at this very moment
+        if trade.status != Status.PROTECTED:
+            return                        # already exiting, closed, or flagged for review
+
+        # 1. Remove the SL/target GTT first: selling while it is active could sell twice.
+        error = None
+        try:
+            await asyncio.to_thread(self.broker.delete_gtt, trade.gtt_id)
+        except Exception as exc:
+            error = exc
+        try:
+            gtt = await asyncio.to_thread(self.broker.gtt_status, trade.gtt_id)
+            state = str(gtt.get("status", "")).lower()
+        except Exception as exc:
+            gtt, state = {}, "" if error is None else f"unknown ({exc})"
+        if state == "triggered":          # SL/target fired in the same moment: that order sells it
+            self._start_exit(trade, gtt.get("exit_order_id"), "GTT triggered while handling the exit message")
+            return
+        if error is not None and state not in ("deleted", "cancelled"):
+            self._alert_not_sold(trade, f"could not remove the SL/target GTT ({error}); it is still in place")
+            return
+        self._event("GTT_DELETED", trade, gtt_id=trade.gtt_id)
+
+        # 2. Sell only what is really there and not already being sold.
+        try:
+            positions = await asyncio.to_thread(self.broker.positions)
+            orders = await asyncio.to_thread(self.broker.orders)
+        except Exception as exc:
+            await self._restore_gtt(trade, inst, ltp, f"could not check the position ({exc})")
+            return
+        net = sum(int(p.get("quantity") or 0) for p in positions
+                  if p.get("tradingsymbol") == trade.tradingsymbol and p.get("exchange") == trade.exchange)
+        selling = 0
+        if not isinstance(self.broker, PaperBroker):
+            ours = {str(t.exit_order_id) for t in self.store.active() if t.id != trade.id and t.exit_order_id}
+            selling = sum(int(o.get("quantity") or 0) - int(o.get("filled_quantity") or 0) for o in orders
+                          if o.get("tradingsymbol") == trade.tradingsymbol and str(o.get("order_id")) not in ours
+                          and str(o.get("transaction_type")).upper() == "SELL"
+                          and str(o.get("status", "")).upper() not in TERMINAL)
+        if net - selling < trade.filled_quantity:
+            self._finish(trade, Status.NEEDS_REVIEW,
+                         f"exit message: Kite shows {net} qty ({selling} already being sold) but this trade has "
+                         f"{trade.filled_quantity}. Nothing sold and its GTT is removed - CHECK KITE", logging.CRITICAL)
+            return
+
+        # 3. Sell at the current price. The LIMIT is only the lowest price accepted: Kite fills a sell at the best
+        # price on offer, so this sells at CMP. The room below makes it fill even if the price is dropping.
+        if not self._offline_paper:
+            try:
+                ltp = await asyncio.to_thread(self.broker.ltp, inst)      # as fresh as possible
+            except Exception as exc:
+                logger.warning("[%s] no fresh price before the exit (%s); using %s", trade.id, exc, ltp)
+        price = max(inst.tick_size, inst.round_down(ltp - self.s.exit_message_buffer))
+        try:
+            oid = await asyncio.to_thread(self.broker.place_exit_now, inst, trade.filled_quantity,
+                                          self.s.order_product, price, trade.id)
+        except Exception as exc:
+            # A timeout can still mean Kite accepted it. If that can't be ruled out, don't add another sell.
+            try:
+                found = [o for o in await asyncio.to_thread(self.broker.orders) if o.get("tag") == trade.id
+                         and str(o.get("transaction_type")).upper() == "SELL"
+                         and str(o.get("status", "")).upper() not in ("REJECTED", "CANCELLED")]
+            except Exception:
+                self._finish(trade, Status.NEEDS_REVIEW, f"exit message: sell order state unknown ({exc}), no SL in "
+                             "place - CHECK KITE NOW", logging.CRITICAL)
+                return
+            if not found:
+                await self._restore_gtt(trade, inst, ltp, f"sell order failed ({exc})")
+                return
+            oid = str(found[-1]["order_id"])
+        self._start_exit(trade, oid, f"{EXIT_MESSAGE_REASON}; LTP {ltp:g}, exit LIMIT @ {price}")
+
+    async def _stop_entry(self, trade: Trade) -> bool:
+        """Cancel an entry that isn't completely bought. True if some of it was bought and must be sold."""
+        try:
+            await asyncio.to_thread(self.broker.cancel_order, trade.entry_order_id)
+        except Exception:
+            logger.warning("[%s] cancel failed; checking order state", trade.id, exc_info=True)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + REPLACE_CANCEL_WAIT_SECONDS
+        while trade.status == Status.ENTRY_PENDING:
+            try:
+                orders = {str(o["order_id"]): o for o in await asyncio.to_thread(self.broker.orders)}
+                order = orders.get(str(trade.entry_order_id)) or {}
+            except Exception:
+                order = {}
+            if trade.status != Status.ENTRY_PENDING:
+                break
+            if str(order.get("status", "")).upper() in TERMINAL:
+                filled = int(order.get("filled_quantity") or 0)
+                if not filled:
+                    self._finish(trade, Status.NO_FILL, "entry cancelled: channel said to exit")
+                    return False
+                await self._protect(trade, filled, float(order.get("average_price") or 0))
+                break
+            if loop.time() >= deadline:
+                self._alert_not_sold(trade, "could not confirm that the entry order was cancelled")
+                return False
+            await asyncio.sleep(1)
+        return True
+
+    async def _restore_gtt(self, trade: Trade, inst: Instrument, ltp: float, why: str) -> None:
+        """The sell didn't go through: put the SL/target back so the position isn't left open without one."""
+        p = self.s.for_underlying(trade.underlying)
+        sl_limit = max(inst.tick_size, inst.round_down(trade.sl_trigger - p.sl_limit_buffer))
+        try:
+            trade.gtt_id = await asyncio.to_thread(
+                self.broker.place_oco_gtt, inst, trade.filled_quantity, self.s.order_product, ltp,
+                trade.sl_trigger, sl_limit, trade.target_price, trade.target_price)
+        except Exception as exc:
+            self._finish(trade, Status.NEEDS_REVIEW, f"exit message: {why}, and the SL could not be put back ({exc}). "
+                         f"{trade.filled_quantity} qty HAS NO SL - EXIT IN KITE NOW", logging.CRITICAL)
+            return
+        self._event("GTT_PLACED", trade, gtt_id=trade.gtt_id, note="restored after a failed exit")
+        self.store.save(trade)
+        self._alert_not_sold(trade, f"{why}; the SL and target were put back")
+
+    def _alert_not_sold(self, trade: Trade, why: str) -> None:
+        logger.critical("[%s] exit message NOT carried out: %s", trade.id, why)
+        self._event("EXIT_MESSAGE_FAILED", trade, reason=why)
+        self._send(f"{self.index_tag(trade.underlying)}\n\U0001f6a8 ACTION NEEDED  [{self.s.trade_mode.upper()}]\n"
+                   f"{self._call_name(trade)}{self._slice_label(trade)} was NOT sold: {why}.\n"
+                   "Exit in Kite yourself if you want to get out.", trade)
+
     async def _find_order_by_tag(self, tag: str) -> str | None:
         try:
             orders = await asyncio.to_thread(self.broker.orders)
@@ -783,7 +1049,7 @@ class TradeManager:
 
         for trade in pending:
             order = orders.get(str(trade.entry_order_id))
-            if order is None:
+            if order is None or trade.id in self._busy or trade.status != Status.ENTRY_PENDING:
                 continue
             status = str(order.get("status", "")).upper()
             filled = int(order.get("filled_quantity") or 0)
@@ -900,11 +1166,14 @@ class TradeManager:
 
     async def _check_gtts(self) -> None:
         for trade in [t for t in self.store.active() if self._mine(t) and t.status == Status.PROTECTED]:
+            gtt_id = trade.gtt_id
             try:
-                gtt = await asyncio.to_thread(self.broker.gtt_status, trade.gtt_id)
+                gtt = await asyncio.to_thread(self.broker.gtt_status, gtt_id)
             except Exception:
                 logger.warning("[%s] could not read GTT %s", trade.id, trade.gtt_id, exc_info=True)
                 continue
+            if trade.id in self._busy or trade.status != Status.PROTECTED or trade.gtt_id != gtt_id:
+                continue    # it is being exited on a channel message
             status = str(gtt.get("status", "")).lower()
             if status == "active":
                 continue
@@ -980,6 +1249,8 @@ class TradeManager:
     def _exit_label(trade: Trade) -> str:
         """Short exit category for reports: TARGET / STOPLOSS / IMMEDIATE_* / UNKNOWN."""
         reason = trade.exit_reason or ""
+        if reason.startswith(EXIT_MESSAGE_REASON):
+            return "EXIT_MESSAGE"
         if "at fill" in reason:
             return "IMMEDIATE_SL" if "SL" in reason else "IMMEDIATE_TARGET"
         if trade.exit_price is None:
