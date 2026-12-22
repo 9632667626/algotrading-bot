@@ -19,23 +19,97 @@ PE = "Nifty 25500PE\nGood Above @ 120\nSl : 100"
 LOT = 65
 
 
-@pytest.mark.parametrize("text,price,key", [
-    (EXIT, 160, None), ("Risky Exit Now @160", 160, None), ("risky exit now 160.5", 160.5, None),
-    ("Exit now", None, None), ("\u26a0\ufe0f Risky Exit Now @ 1,160", 1160, None), ("Risky exit @160", 160, None),
-    ("Nifty 25650CE Risky Exit Now @ 160", 160, "NIFTY25650CE"),
-    ("Nifty 25650 CE\nRisky Exit Now @ 160", 160, "NIFTY25650CE"),
+@pytest.mark.parametrize("text,price", [
+    (EXIT, 160), ("Risky Exit Now @ 260\n\nHolding Follow SL", 260), ("Risky Exit Now @160", 160), ("risky exit now 160.5", 160.5),
+    ("Risky Exit", None), ("risky exit", None), ("RISKY EXIT!!", None), ("Exit", None), ("EXIT", None), ("Exit.", None),
+    ("Risky", None), ("\u26a0\ufe0f Risky", None), ("Risky\nExit", None), ("Exit now", None), ("Exit now guys", None),
+    ("Please exit", None), ("Guys exit immediately", None), ("Exit from this trade", None), ("Exit at cost", None),
+    ("Risky now, holding follow SL", None), ("Risky Exit\n\nHolding Follow SL", None), ("Riskey exit @ 160", 160),
+    ("Exit @ 1,160", 1160), ("Risky exit around 160", 160), ("All exit @ 160", 160), ("Exit CE", None),
+    ("Nifty 25650CE\nGood Above @ 170\nSl : 150\n\nRisky Exit Now @ 160", 160),
 ])
-def test_exit_messages_understood(text, price, key):
+def test_exit_messages_understood(text, price):
     e = parse_exit(text)
-    assert (e.price, e.key) == (price, key)
+    assert e is not None and e.price == price
+
+
+def test_exit_message_hints():
+    e = parse_exit("Nifty 25650 CE Risky Exit Now @ 160")
+    assert (e.underlying, e.strike, e.option_type, e.price) == ("NIFTY", 25650, "CE", 160)
+    e = parse_exit("Exit 25650CE")
+    assert (e.underlying, e.strike, e.option_type, e.price) == (None, 25650, "CE", None)
+    assert parse_exit("Sensex exit").underlying == "SENSEX" and parse_exit("Exit PE").option_type == "PE"
 
 
 @pytest.mark.parametrize("text", [
-    "Don't exit now", "No need to exit now, hold", "Risky exit done @160", "Holding Follow SL", "Target hit, exit plan later",
-    "Those who took risky exit now relax", CE, "", None, "Should we exit now?",
+    "Don't exit now", "Don\u2019t exit", "Dont exit", "Do not exit", "No need to exit now, hold", "No exit now", "Not an exit",
+    "Risky exit done @160", "Exit given at 180", "Target hit, exit plan later", "Those who took risky exit now relax",
+    "Should we exit now?", "Exit?", "Exit if it breaks 150", "Exit below 150", "Will update exit", "Wait for exit message",
+    "We exited at 180", "Already exit at 180", "Risky trade, small qty", "Risky call use less quantity", "Risky market today",
+    "Risky call\nNifty 25650CE\nGood Above @ 170\nSl : 150", CE, "Holding Follow SL", "Target done", "Good morning", "", None,
 ])
 def test_other_messages_are_not_exits(text):
     assert parse_exit(text) is None
+
+
+@pytest.mark.parametrize("text", ["Risky Exit", "Exit", "Risky", "Risky Exit Now @ 260\n\nHolding Follow SL"])
+def test_short_messages_sell_the_live_call(env, text):
+    t = env.buy(CE, "c:1", 170)
+    env.say(text, "c:2")
+    assert len(env.fake.sells()) == 1 and env.get(t).status == Status.EXITING
+
+
+@pytest.mark.parametrize("text", [
+    "Small Qty ! Risky\n\nNifty 25650 pe\n\nGood Above @ 160\nSl : 140", "Small Qty ! Risky\n\nNifty 25700 pe\n\nGood Above @ 185\nSl : 165",
+    "Small quantity \n\nNifty 25750Pe\n\nGood Above @ 210\n\nSl : 190", "Nifty 25700ce\n\nGood Above @ 138\n\nSl : 132",
+])
+def test_real_channel_calls_are_calls_not_exits(text):
+    assert parse_signal(text) is not None and parse_exit(text) is None
+
+
+@pytest.mark.parametrize("text", ["Small Qty ! Risky", "Risky\n\nNifty 25650 pe\n\nGood Abv 160", "Small Qty ! Risky\n\nNifty 25650 pe"])
+def test_incomplete_risky_calls_never_sell(env, text):
+    env.buy(CE, "c:1", 170); env.say(text, "c:2")
+    assert not env.fake.sells()
+
+
+def test_real_risky_call_then_exit(env):
+    t = env.buy("Small Qty ! Risky\n\nNifty 25650 ce\n\nGood Above @ 170\nSl : 150", "c:1", 170)
+    assert env.get(t).status == Status.PROTECTED
+    env.say("Risky Exit", "c:2")
+    assert len(env.fake.sells()) == 1
+
+
+def test_new_call_marked_risky_is_bought_not_an_exit(env):
+    ce = env.buy(CE, "c:1", 170)
+    pe = env.say("Risky call, small qty\n" + PE, "c:2")
+    assert pe.status == Status.ENTRY_PENDING and env.get(ce).status == Status.PROTECTED and not env.fake.sells()
+
+
+@pytest.mark.parametrize("text", ["Don't exit, hold", "Exit if it breaks 150", "Risky market today", "We exited at 180"])
+def test_unclear_message_alerts_but_does_not_sell(env, text):
+    env.say(text, "c:0")
+    assert not env.sent                                  # nothing live: no noise
+    t = env.buy(CE, "c:1", 170)
+    env.say(text, "c:2")
+    assert not env.fake.sells() and env.get(t).status == Status.PROTECTED
+    assert "CHECK THIS MESSAGE" in env.sent[-1] and "NOT sold" in env.sent[-1]
+
+
+def test_ordinary_messages_make_no_noise(env):
+    env.buy(CE, "c:1", 170); n = len(env.sent)
+    env.say("Holding Follow SL", "c:2"); env.say("Good going", "c:3")
+    assert len(env.sent) == n
+
+
+def test_two_live_calls_and_only_ce_or_pe_in_the_message(env):
+    env.buy(CE, "c:1", 170); env.buy(PE, "c:2", 120)
+    env.say("Risky Exit", "c:3")
+    assert not env.fake.sells() and "more than one call is running" in env.sent[-1]
+    env.say("PE exit", "c:4")
+    assert [p["tradingsymbol"] for p in env.fake.sells()] == ["PE"]
+    env.say("Exit 25650CE", "c:5")
+    assert [p["tradingsymbol"] for p in env.fake.sells()] == ["PE", "CE"]
 
 
 def test_signal_parser_unchanged_by_exit_text():
@@ -367,3 +441,33 @@ def test_message_only_touches_trades_live_in_the_account(env):
     skipped = env.say(PE, "c:1")                          # posted, but not bought
     env.say(EXIT, "c:2")
     assert not env.fake.sells() and not env.fake.cancelled and env.get(skipped).status == Status.ENTRY_PENDING
+
+
+def test_log_tells_the_whole_story(env, caplog):
+    caplog.set_level("INFO")
+    t = env.buy(CE, "c:1", 170); env.fake.prices["CE"] = 160
+    env.say("Risky Exit", "c:2")
+    env.fake.fill(env.get(t).exit_order_id, LOT, 159.8); run(env.mgr._check_exits())
+    lines = [r.getMessage() for r in caplog.records if "[RISKY EXIT]" in r.getMessage()]
+    assert len(lines) == 4
+    assert "message received: 'Risky Exit'" in lines[0] and "Selling NIFTY 25650 CE" in lines[1]
+    assert "sell order" in lines[2] and "65 qty, price now 160" in lines[2]
+    assert "SOLD NIFTY 25650 CE: 65 qty, bought 170" in lines[3] and "sold 159.8" in lines[3]
+    assert "because the channel said 'Risky Exit'" in lines[3]
+    saved = env.mgr.store.db.query("select exit_reason, exit_message from trades where id=?", (t.id,))[0]
+    assert tuple(saved) == ("EXIT_MESSAGE", "Risky Exit")
+
+
+def test_log_when_not_sold(env, caplog):
+    env.buy(CE, "c:1", 170); env.buy(PE, "c:2", 120)
+    env.say("Risky Exit", "c:3"); env.say("Don't exit", "c:4")
+    lines = [r.getMessage() for r in caplog.records if "[RISKY EXIT]" in r.getMessage()]
+    assert any("NOT SOLD: the message has no price" in x for x in lines) and any("unclear message" in x for x in lines)
+
+
+def test_normal_target_exit_has_no_risky_log(env, caplog):
+    t = env.buy(CE, "c:1", 170)
+    env.fake.add_order("900", "OPEN", sym="CE")
+    env.fake.live[int(env.get(t).gtt_id)] = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "900"}}}]}
+    run(env.mgr._check_gtts()); env.fake.fill("900", LOT, 180); run(env.mgr._check_exits())
+    assert env.get(t).exit_reason == "TARGET" and "[RISKY EXIT]" not in caplog.text and env.get(t).exit_message is None

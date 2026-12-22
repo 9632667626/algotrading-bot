@@ -31,7 +31,7 @@ import uuid
 from .brokers import TERMINAL, PaperBroker
 from .config import EXCHANGE_FOR_DEFAULT_TICK, Settings, now_ist
 from .instruments import EXCHANGE_FOR, Instrument, InstrumentResolver
-from .signal_parser import ExitCall, parse_exit, parse_signal
+from .signal_parser import ExitCall, mentions_exit, parse_exit, parse_signal
 from .store import Status, Trade
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 GTT_CHECK_EVERY_SECONDS = 15
 REPLACE_CANCEL_WAIT_SECONDS = 10
 EXIT_MESSAGE_REASON = "exit message from channel"
+EXIT_LOG = "[RISKY EXIT]"           # every log line about an exit message starts with this
 FUNDS_REFRESH_TRIES = 4             # Kite can take a moment to free the money of a cancelled order
 
 
@@ -342,6 +343,8 @@ class TradeManager:
         if signal is None:
             logger.info("Ignored message (not a signal): %r", (text or "")[:120])
             self._decide(signal_id, "NOT_A_SIGNAL")
+            if self.s.exit_on_message and mentions_exit(text):
+                self._mention_alert(text)
             return None
         if self.signals is not None:
             self.signals.record_parsed(signal_id, signal)
@@ -775,11 +778,13 @@ class TradeManager:
         """Sell the call the message is about at the current price. If it isn't clear which call is
         meant, nothing is sold, its SL/target stay active, and you get an alert."""
         def done(decision: str, message: str, trade: Trade | None = None) -> None:
-            logger.warning("Exit message %r: %s", text[:80], message)
+            logger.warning("%s %s | message: %r", EXIT_LOG, message.replace("\n", " "), said)
             self._decide(signal_id, decision, message, trade.id if trade else None)
             tag = self.index_tag(trade.underlying) + "\n" if trade else ""
             self._send(f"{tag}\U0001f6aa EXIT MESSAGE  [{self.s.trade_mode.upper()}]\n{text.strip()[:120]}\n{message}", trade)
 
+        said = " ".join(text.split())[:120]
+        logger.warning("%s message received: %r", EXIT_LOG, said)
         now = now_ist()
         chat = message_ref.rsplit(":", 1)[0] if message_ref and ":" in message_ref else None
         orders = {}
@@ -828,7 +833,19 @@ class TradeManager:
                                  "SL and target are still active.", todo[0])
             return
         done("EXIT_SIGNAL", f"Selling {self._call_name(todo[0])} at the current price (about {ltp:g}).", todo[0])
+        for t in todo:
+            t.exit_message = said
         await asyncio.gather(*(self._exit_now(t, ltp) for t in todo))
+
+    def _mention_alert(self, text: str) -> None:
+        """The channel talks about exiting/risk but doesn't clearly say to sell: tell the user, don't sell."""
+        live = [t for t in self.store.active() if self._mine(t) and t.status in (Status.PROTECTING, Status.PROTECTED)]
+        if live:
+            names = ", ".join(sorted({self._call_name(t) for t in live}))
+            logger.warning("%s unclear message, %s NOT sold: %r", EXIT_LOG, names, " ".join(text.split())[:120])
+            self._send(f"\u2139\ufe0f CHECK THIS MESSAGE  [{self.s.trade_mode.upper()}]\n{text.strip()[:200]}\n"
+                       f"It mentions exit/risk but isn't a clear instruction to sell. {names} is NOT sold; "
+                       "SL and target stay active.", live[0])
 
     @staticmethod
     def _call_name(t: Trade) -> str:
@@ -854,17 +871,20 @@ class TradeManager:
     def _which_call(self, call: ExitCall, calls: dict[str, list[Trade]], prices: dict[str, float],
                     reply_to: str | None) -> tuple[str | None, str]:
         """(call to sell, '') or (None, why it isn't clear)."""
-        named = call.key
-        if named is None and reply_to and self.signals is not None:
-            named = self.signals.key_of_message(reply_to)      # the message is a reply to the call itself
-        if named is not None:
-            return (named, "") if named in calls else (None, f"the message is about {named}, which isn't running.")
+        fits = {k: v for k, v in calls.items() if call.fits(v[0].underlying, v[0].strike, v[0].option_type)}
+        if not fits:
+            return None, "the message is about a different call than the one(s) running."
+        calls = fits
+        if call.strike is None and reply_to and self.signals is not None:
+            replied = self.signals.key_of_message(reply_to)    # the message is a reply to the call itself
+            if replied is not None:
+                return (replied, "") if replied in calls else (None, f"the message is about {replied}, which isn't running.")
         if len(calls) == 1:
             return next(iter(calls)), ""       # an exit message is always for the call that is live in the account
         if call.price is None:
             return None, "the message has no price and more than one call is running."
         near = max(10.0, 0.10 * call.price)
-        gaps = sorted((abs(p - call.price), k) for k, p in prices.items())
+        gaps = sorted((abs(p - call.price), k) for k, p in prices.items() if k in calls)
         close = [(g, k) for g, k in gaps if g <= near]
         if not close:
             return None, f"more than one call is running and none is near {call.price:g}."
@@ -906,6 +926,7 @@ class TradeManager:
         except Exception as exc:
             gtt, state = {}, "" if error is None else f"unknown ({exc})"
         if state == "triggered":          # SL/target fired in the same moment: that order sells it
+            logger.warning("%s [%s] SL/target had just triggered in Kite; following that order instead", EXIT_LOG, trade.id)
             self._start_exit(trade, gtt.get("exit_order_id"), "GTT triggered while handling the exit message")
             return
         if error is not None and state not in ("deleted", "cancelled"):
@@ -960,6 +981,8 @@ class TradeManager:
                 await self._restore_gtt(trade, inst, ltp, f"sell order failed ({exc})")
                 return
             oid = str(found[-1]["order_id"])
+        logger.warning("%s [%s] sell order %s placed: %s %s qty, price now %g, lowest accepted %g%s", EXIT_LOG, trade.id,
+                       oid, self._call_name(trade), trade.filled_quantity, ltp, price, self._slice_label(trade))
         self._start_exit(trade, oid, f"{EXIT_MESSAGE_REASON}; LTP {ltp:g}, exit LIMIT @ {price}")
 
     async def _stop_entry(self, trade: Trade) -> bool:
@@ -1008,7 +1031,7 @@ class TradeManager:
         self._alert_not_sold(trade, f"{why}; the SL and target were put back")
 
     def _alert_not_sold(self, trade: Trade, why: str) -> None:
-        logger.critical("[%s] exit message NOT carried out: %s", trade.id, why)
+        logger.critical("%s [%s] NOT SOLD %s: %s", EXIT_LOG, trade.id, self._call_name(trade), why)
         self._event("EXIT_MESSAGE_FAILED", trade, reason=why)
         self._send(f"{self.index_tag(trade.underlying)}\n\U0001f6a8 ACTION NEEDED  [{self.s.trade_mode.upper()}]\n"
                    f"{self._call_name(trade)}{self._slice_label(trade)} was NOT sold: {why}.\n"
@@ -1227,6 +1250,10 @@ class TradeManager:
                             net_qty=net, pnl=trade.pnl)
                 self._finish(trade, Status.CLOSED, detail)
                 logger.info("[%s] P&L %s", trade.id, trade.pnl)
+                if trade.exit_reason == "EXIT_MESSAGE":
+                    logger.warning("%s [%s] SOLD %s: %s qty, bought %s, sold %s, P&L %s | because the channel said %r",
+                                   EXIT_LOG, trade.id, self._call_name(trade), trade.filled_quantity,
+                                   trade.avg_fill_price, trade.exit_price, self._money(trade.pnl), trade.exit_message)
                 continue
 
             started = dt.datetime.fromisoformat(trade.exit_started_at) if trade.exit_started_at else now

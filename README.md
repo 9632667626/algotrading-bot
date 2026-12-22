@@ -66,15 +66,22 @@ needs the BSE F&O segment enabled.
 
 ## Exit messages from the channel
 
-On `Risky Exit Now @ 160` (also `Risky Exit Now @160`, `Exit now`), the bot sells the running call at the
+The wording varies, so the keywords **Risky** and **Exit** decide: `Risky Exit Now @ 160`, `Risky Exit`, `Exit`,
+`Risky`. Not treated as an exit: "don't exit", "exit done", "exit if ...", questions, a new call that says risky,
+and "risky trade, small qty". If such a message comes while a call is live, you get an alert so you can decide.
+
+On an exit message the bot sells the running call at the
 current price: it removes the SL/target GTT, checks the position in Kite, then sells at the best price
 available (never more than `EXIT_MESSAGE_BUFFER`, 2 points, below the price it just read; chased if it doesn't fill). If only part of the entry was bought, the rest is cancelled.
 
 An exit message is for the call that is live in the account: with one live call, that one is sold. With
-several live calls, the bot uses the call named in the message, the call it replies to, or the one whose
+several live calls, the bot uses what the message says (index, strike, CE/PE), the call it replies to, or the one whose
 price is near the price in the message (within 10 points or 10%). If that isn't clear, **nothing is sold**, SL
 and target stay active, and you get an alert. If a sell fails, the SL/target is put back. Turn it off with
 `EXIT_ON_MESSAGE=false`.
+
+Every step is logged with the tag `[RISKY EXIT]`: `grep "RISKY EXIT" logs/algobot.log`. In the database, such a
+trade has `exit_reason = EXIT_MESSAGE` and the channel's words in `exit_message`.
 
 ## Funds
 

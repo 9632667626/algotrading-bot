@@ -78,6 +78,7 @@ class Trade:
     sl_trigger: float | None = None
     exit_price: float | None = None
     exit_reason: str | None = None
+    exit_message: str | None = None       # the channel message that made the bot sell ("Risky Exit")
     exited_at: str | None = None
     pnl: float | None = None
     pnl_points: float | None = None

@@ -108,30 +108,63 @@ def parse_signal(text: str | None) -> Signal | None:
     return signal
 
 
-# "Risky Exit Now @ 160", "Risky Exit Now @160", "Exit now", "Nifty 25650CE Risky exit now @ 160".
-# The line has to START with it (after an optional call name), so "don't exit now" or "risky exit done" don't match.
-_EXIT_RE = re.compile(
-    r"^[^\w\n]*(?:(?:bank\s*nifty|fin\s*nifty|midcp\s*nifty|nifty|sensex|bankex)\s*-?\s*\d{3,6}\s*(?:ce|pe)\b[^\w\n]*)?"
-    r"(?:(?:risky\s+)?exit\s*now\b|risky\s+exit\b(?=\s*(?:@|at\b)))"
-    r"(?:\s*(?:@|at|:|-)?\s*" + _NUM + r")?",
-    re.IGNORECASE | re.MULTILINE,
-)
+# ---- exit messages. The wording varies ("Risky Exit Now @ 160", "Risky Exit", "Exit", "Risky"), so the
+# keywords decide. What is NOT an instruction to get out now is filtered out by _NOT_NOW.
+_KEYWORD_RE = re.compile(r"\b(?:exit|risk[ei]?y)\b", re.IGNORECASE)
+_MENTION_RE = re.compile(r"\b(?:exit\w*|risk[ei]?y)\b", re.IGNORECASE)
+_EXIT_WORD_RE = re.compile(r"\bexit\b", re.IGNORECASE)
+# Unmistakable even when the message repeats the original call with its entry and SL.
+_EXPLICIT_EXIT_RE = re.compile(r"\brisk[ei]?y\s+exit\b|\bexit\s*now\b", re.IGNORECASE)
+_NOT_NOW = [re.compile(p, re.IGNORECASE) for p in (
+    r"\b(?:don'?t|do\s+not|not|never|avoid|without|no|no\s+need\s+(?:to|of|for))\s+(?:\w+\s+){0,2}exit\b",   # don't exit
+    r"\bexit\s+(?:\w+\s+)?(?:done|given|hit|over|completed?|taken|was|plan|later|soon|if|when|once|only|above|below|not)\b",
+    r"\b(?:already|took|taken|gave|will|would|shall|can|could|may|when|if|until|till|before|after|wait\w*)\s+(?:\w+\s+){0,3}exit\b",
+    r"\bexit\b[^\n]*\?",                                                                                     # a question
+)]
+# "Risky" on its own often describes an entry ("risky trade, small qty"), not an exit.
+_RISKY_ENTRY_RE = re.compile(r"\b(?:trades?|calls?|entry|buy|qty|quantity|lots?|market|zone|day|level)\b", re.IGNORECASE)
+_EXIT_PRICE_RE = re.compile(r"\b(?:exit|risk[ei]?y)\b(?:\s*now\b)?\s*(?:@|at\b|:|-|around\b|near\b)*\s*" + _NUM
+                            + r"(?!\s*(?:ce|pe|\d))", re.IGNORECASE)
+_AT_PRICE_RE = re.compile(r"@\s*" + _NUM)
+_HINT_UNDERLYING_RE = re.compile(r"\b(bank\s*nifty|fin\s*nifty|midcp\s*nifty|nifty|sensex|bankex)\b", re.IGNORECASE)
+_HINT_STRIKE_RE = re.compile(r"\b(\d{4,6})\s*(?:ce|pe)\b", re.IGNORECASE)
+_HINT_TYPE_RE = re.compile(r"(?:\b|\d)(ce|pe)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class ExitCall:
-    price: float | None         # price in the message, used to tell which call is meant
-    key: str | None             # the call, if the message names it
+    price: float | None = None          # anything the message says about which call is meant
+    underlying: str | None = None
+    strike: int | None = None
+    option_type: str | None = None
+
+    def fits(self, underlying: str, strike: int, option_type: str) -> bool:
+        return (self.underlying in (None, underlying) and self.strike in (None, strike)
+                and self.option_type in (None, option_type))
 
 
 def parse_exit(text: str | None) -> ExitCall | None:
     """An instruction from the channel to get out of the running call now."""
-    m = _EXIT_RE.search(text or "")
-    if not m:
+    text = (text or "").replace("\u2019", "'")
+    if not _KEYWORD_RE.search(text) or any(p.search(text) for p in _NOT_NOW):
         return None
-    named = _INSTRUMENT_RE.search(text)
-    key = None
-    if named:
-        underlying = _UNDERLYINGS[re.sub(r"\s+", "", named.group(1)).upper()]
-        key = f"{underlying}{int(named.group(2))}{named.group(3).upper()}"
-    return ExitCall(price=float(m.group(1).replace(",", "")) if m.group(1) else None, key=key)
+    if not _EXPLICIT_EXIT_RE.search(text):
+        if parse_signal(text) is not None:
+            return None                                  # a new call that happens to say "risky" or "exit"
+        # The channel heads new calls with "Small Qty ! Risky": without the word "exit" that is an entry,
+        # also when it is sent on its own or the rest of the call can't be read.
+        if not _EXIT_WORD_RE.search(text) and (_RISKY_ENTRY_RE.search(text) or _HINT_STRIKE_RE.search(text)):
+            return None
+    price = _EXIT_PRICE_RE.search(text) or _AT_PRICE_RE.search(text)
+    name, strike, kind = _HINT_UNDERLYING_RE.search(text), _HINT_STRIKE_RE.search(text), _HINT_TYPE_RE.search(text)
+    return ExitCall(
+        price=float(price.group(1).replace(",", "")) if price else None,
+        underlying=_UNDERLYINGS[re.sub(r"\s+", "", name.group(1)).upper()] if name else None,
+        strike=int(strike.group(1)) if strike else None,
+        option_type=kind.group(1).upper() if kind else None,
+    )
+
+
+def mentions_exit(text: str | None) -> bool:
+    """Says something about exiting or risk, but isn't an instruction to sell now and isn't a new call."""
+    return bool(_MENTION_RE.search(text or "")) and parse_exit(text) is None and parse_signal(text) is None
