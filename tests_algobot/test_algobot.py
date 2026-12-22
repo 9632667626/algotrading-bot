@@ -896,3 +896,23 @@ def test_preload_failure_is_not_fatal(clock):
     r = InstrumentResolver(fetch)
     r.preload(("NIFTY", "SENSEX"))
     assert sorted(calls) == ["BFO", "NFO"]
+
+
+def test_sensex_user_example_market_entry_target_30(clock, tmp_path, monkeypatch, settings):
+    """Sensex 74400CE / Good Above @ 250 / Sl : 210 with LTP 255 -> buy at CMP; target = fill + 30."""
+    monkeypatch.setenv("SENSEX_TARGET_POINTS", "30")
+    monkeypatch.setenv("ABOVE_TRIGGER_ACTION", "market")
+    s2 = load_settings(tmp_path / "none.env")
+    fake = FakeKite()
+    fake.instrument_rows["BFO"] = [row("SENSEX", 74400, "CE", TODAY + dt.timedelta(days=2), exch="BFO", lot=20,
+                                       sym="SENSEX26D2374400CE")]
+    fake.ltp_value = 255
+    mgr = make(s2, fake)
+    trade = run(mgr.handle_message("Sensex 74400CE\n\nGood Above @ 250\n\nSl : 210"))
+    entry = fake.placed[0]
+    assert trade.market_entry and entry["order_type"] == "LIMIT" and entry["price"] == 257 and entry["exchange"] == "BFO"
+    fake.fill(trade.entry_order_id, entry["quantity"], 256)
+    fake.ltp_value = 257
+    run(mgr._check_entries())
+    gtt = fake.gtts[0]
+    assert gtt["trigger_values"] == [209, 286] and [o["price"] for o in gtt["orders"]] == [207, 286]
