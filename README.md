@@ -64,6 +64,16 @@ exits on BFO. NIFTY and SENSEX calls can run at the same time. Any trade setting
 SENSEX by prefixing it, e.g. `SENSEX_TARGET_POINTS=20` (see `bot_settings.example`). Your Zerodha account
 needs the BSE F&O segment enabled.
 
+## Funds
+
+If the free cash doesn't cover `LOTS_PER_TRADE`, the bot buys as many lots as it does cover (10 configured,
+money for 7 → 7 lots) and says so in the alert. Charges are included. Pledged collateral isn't counted,
+because it can't pay an option premium. Below `MIN_LOTS_PER_TRADE` (default 1) the call is skipped.
+
+A waiting order at Kite blocks its money. So with CE and PE calls posted together, the first one is placed
+and the second gets the lots the remaining cash covers, or is skipped if that is none.
+Settings: `MIN_LOTS_PER_TRADE`, `FUNDS_RESERVE`, `PAPER_FUNDS` (paper mode).
+
 ## Large orders (above the exchange freeze limit)
 
 One order can be at most 27 lots for NIFTY and 50 lots for SENSEX (exchange freeze limits). If
@@ -81,12 +91,35 @@ All database code is in `algobot/db.py`; the trading logic has no SQL.
 | `signals` | Telegram message | raw text, parsed values, decision (TRADED / REPEAT_IGNORED / SKIPPED / NOT_A_SIGNAL / ...) and reason. A Telegram message can only be stored once, so it can never be traded twice, even after a restart. |
 | `trades` | trade | plan, entry order, fill price and time, GTT, exit order, exit price, chase steps, P&L, status |
 | `events` | action | timeline: order placed, fills, cancels, GTT placed/triggered, chase steps, alerts, every status change, with the exact values |
+| `premium_tracking` | call, bought or not | how high the premium went before the SL, even after the target was hit (see below) |
 
 - The message is saved **before** the bot acts on it, and the trade **before** each order is sent.
 - If you add a field to `Trade` later, it's added to the database automatically at startup.
 - An old `data/trades.json` is imported once and renamed `trades.imported.json`.
 - Open the file with the free **DB Browser for SQLite** app, even while the bot is running.
 - Back it up regularly (on AWS: a daily copy to S3).
+
+### How far each call went (`premium_tracking`)
+
+Every call the bot reads is followed, **bought or not**. Points count from the bot's buy price, or from the
+call's entry level if it wasn't bought. The bot keeps following after the target is hit and the trade is
+closed, until the premium touches the SL, or 15:30 if it never does. Example, "25650 CE above 170, SL 150":
+
+| Column | Example | Meaning |
+|---|---|---|
+| `summary` | Bought at 170, target 180 hit at 10:05, highest 225 (+55 points) at 10:40, then hit SL 150 at 11:20 | the whole story |
+| `bot_bought` / `not_bought_reason` | YES | or NO, and why |
+| `highest_premium` / `highest_at` | 225 / 10:40:05 | highest price, and when |
+| `highest_points` / `highest_percent` | 55 / 32.4 | rise from the start price |
+| `exit_price` / `trade_points` | 180 / 10 | where the bot sold |
+| `points_missed` / `rupees_missed` | 45 / 2925 | highest price minus exit price (and x quantity) |
+| `status` | SL_HIT | see `PREMIUM_COLUMNS` in `algobot/db.py` |
+
+`python run_bot.py --report` also shows, per index, what a target of +10, +15, ... +100 points would have made.
+
+It checks every 5 seconds and uses the day's high/low to catch spikes in between. After a restart or lost
+connection, the missing time is filled in from Kite's 1-minute candles. If prices can't be read for 3
+minutes you get a Telegram alert and it keeps retrying. Calls posted while the bot is off aren't seen.
 
 ## Running on AWS
 

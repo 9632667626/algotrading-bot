@@ -13,6 +13,8 @@ Repeat signals for the same strike/type:
   * same entry price as a running trade   -> ignored (repost)
   * new price, earlier entry still pending -> old entry cancelled, new one placed
   * new price, earlier trade already filled -> taken as a second trade
+
+Funds: not enough for LOTS_PER_TRADE -> buy as many lots as the free funds cover.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 GTT_CHECK_EVERY_SECONDS = 15
 REPLACE_CANCEL_WAIT_SECONDS = 10
+FUNDS_REFRESH_TRIES = 4             # Kite can take a moment to free the money of a cancelled order
 
 
 class TradeManager:
@@ -51,6 +54,7 @@ class TradeManager:
         self._monitor_task: asyncio.Task | None = None
         self._stopping = False
         self._signal_lock = asyncio.Lock()
+        self._cancelled_entry = False   # an entry was just cancelled: Kite may still show its money as used
         self._last_gtt_check = 0.0
         # Set by the Telegram listener once logged in: async fn(text) that sends you a message.
         self.notifier = None
@@ -536,6 +540,7 @@ class TradeManager:
                 status = str(order.get("status", "")).upper()
                 filled = int(order.get("filled_quantity") or 0)
                 if status in TERMINAL:
+                    self._cancelled_entry = True
                     if filled > 0:
                         logger.info("[%s] Old entry filled %s before the cancel; protecting it", old.id, filled)
                         await self._protect(old, filled, float(order.get("average_price") or 0))
@@ -629,13 +634,25 @@ class TradeManager:
             order_type, trigger_price = "SL", trigger
             limit = inst.round_up(trigger + p.entry_limit_buffer)
 
-        # 3. Place the entry - split into several orders if above the exchange freeze limit
-        lots = [p.lots_per_trade]
-        if p.max_lots_per_order and p.lots_per_trade > p.max_lots_per_order:
-            full, rest = divmod(p.lots_per_trade, p.max_lots_per_order)
+        # 3. Size the order to the free funds, then place it
+        total_lots, funds = p.lots_per_trade, None
+        if not self._offline_paper:
+            total_lots, funds = await self._affordable_lots(trade.underlying, inst.lot_size, limit)
+        if total_lots < p.min_lots_per_trade:
+            self._finish(trade, Status.SKIPPED,
+                         f"not enough funds: \u20b9{max(0, funds or 0):,.0f} free covers {total_lots} lot(s), "
+                         f"minimum is {p.min_lots_per_trade} (1 lot = \u20b9{inst.lot_size * limit:,.0f})", logging.ERROR)
+            return
+        quantity = trade.quantity = total_lots * inst.lot_size
+        trade.requested_lots = p.lots_per_trade if total_lots < p.lots_per_trade else None
+
+        # 4. Place the entry - split into several orders if above the exchange freeze limit
+        lots = [total_lots]
+        if p.max_lots_per_order and total_lots > p.max_lots_per_order:
+            full, rest = divmod(total_lots, p.max_lots_per_order)
             lots = [p.max_lots_per_order] * full + ([rest] if rest else [])
         if len(lots) == 1:
-            await self._place_entry(trade, inst, quantity, p.lots_per_trade, order_type, limit, trigger_price, ltp)
+            await self._place_entry(trade, inst, quantity, total_lots, order_type, limit, trigger_price, ltp)
             return
 
         slices = [trade]
@@ -644,7 +661,7 @@ class TradeManager:
             child = dataclasses.replace(trade, id=uuid.uuid4().hex[:12], slice_no=i, entry_order_id=None)
             slices.append(child)
         logger.info("[%s] %d lots is above the freeze limit of %d: splitting into %d orders (%s lots)",
-                    trade.id, p.lots_per_trade, p.max_lots_per_order, len(lots), " + ".join(map(str, lots)))
+                    trade.id, total_lots, p.max_lots_per_order, len(lots), " + ".join(map(str, lots)))
         for t, n in zip(slices, lots):
             t.quantity = n * inst.lot_size
             self.store.save(t)
@@ -656,8 +673,53 @@ class TradeManager:
                 f"\u23f3 [{self.s.trade_mode.upper()}] {trade.tradingsymbol}: ENTRY_PENDING\n"
                 f"BUY {sum(t.quantity for t in placed)} qty = {sum(lots[t.slice_no - 1] for t in placed)} lots "
                 f"in {len(placed)} orders ({' + '.join(str(lots[t.slice_no - 1]) for t in placed)} lots)\n"
-                f"{how} | SL {trade.stoploss}" + (f" | target {trade.signal_target}" if trade.signal_target else ""),
+                f"{how} | SL {trade.stoploss}" + (f" | target {trade.signal_target}" if trade.signal_target else "")
+                + (f"\n{self._reduced_note(trade, total_lots)}" if trade.requested_lots else ""),
                 trade)
+
+    # ------------------------------------------------------------------ funds
+    async def _free_funds(self) -> float | None:
+        """Rupees free for a new option buy; None = unknown/unlimited (Kite then has the last word)."""
+        try:
+            funds = await asyncio.to_thread(self.broker.available_funds)
+        except Exception as exc:
+            logger.warning("Could not read available funds (%s)", exc)
+            return None
+        return None if funds is None else funds - self.s.funds_reserve
+
+    def _lots_that_fit(self, underlying: str, lot_size: int, limit: float, funds: float | None) -> int:
+        """Lots (up to LOTS_PER_TRADE) that `funds` can pay for at the limit price, charges included."""
+        p = self.s.for_underlying(underlying)
+        if funds is None:
+            return p.lots_per_trade
+        for lots in range(p.lots_per_trade, 0, -1):
+            orders = -(-lots // p.max_lots_per_order) if p.max_lots_per_order else 1
+            # brokerage + GST per order, and a small allowance for exchange charges and stamp duty
+            if lots * lot_size * limit * 1.001 + 25 * orders <= funds:
+                return lots
+        return 0
+
+    async def _affordable_lots(self, underlying: str, lot_size: int, limit: float) -> tuple[int, float | None]:
+        """(lots, free funds). Right after a cancelled order Kite can still show its money as used,
+        so a short result is checked again for a few seconds before buying fewer lots."""
+        want = self.s.for_underlying(underlying).lots_per_trade
+        just_cancelled, self._cancelled_entry = self._cancelled_entry, False
+        for attempt in range(FUNDS_REFRESH_TRIES if just_cancelled else 1):
+            if attempt:
+                await asyncio.sleep(1)
+            funds = await self._free_funds()
+            lots = self._lots_that_fit(underlying, lot_size, limit, funds)
+            if lots >= want:
+                break
+        return lots, funds
+
+    @staticmethod
+    def _reduced_note(trade: Trade, lots: int) -> str | None:
+        if not trade.requested_lots:
+            return None
+        if (trade.slice_count or 1) > 1:
+            return f"\u26a0\ufe0f Reduced from {trade.requested_lots} lots: not enough funds"
+        return f"\u26a0\ufe0f Funds cover {lots} of {trade.requested_lots} lots"
 
     async def _place_entry(self, trade: Trade, inst: Instrument, quantity: int, lots: int, order_type: str,
                            limit: float, trigger_price: float | None, ltp: float | None) -> None:
@@ -683,7 +745,7 @@ class TradeManager:
         self._event("ORDER_PLACED", trade, order_id=order_id, side="BUY", order_type=order_type,
                     trigger_price=trigger_price, price=limit, quantity=quantity, product=self.s.order_product,
                     tradingsymbol=inst.tradingsymbol, exchange=inst.exchange, ltp=ltp)
-        self._finish(trade, Status.ENTRY_PENDING, None)
+        self._finish(trade, Status.ENTRY_PENDING, self._reduced_note(trade, lots))
         logger.info("[%s] Entry order id %s", trade.id, order_id)
 
     async def _find_order_by_tag(self, tag: str) -> str | None:

@@ -63,6 +63,28 @@ class KiteBroker:
         except (KeyError, TypeError, ValueError) as exc:
             raise BrokerError(f"No LTP returned for {inst.key}") from exc
 
+    def day_quotes(self, insts: list[Instrument]) -> dict[str, dict]:
+        """{key: {ltp, high, low, traded_on}} for several options in one request; high/low are the day's so far."""
+        out = {}
+        for key, v in self.kite.quote([i.key for i in insts]).items():
+            if not v or not v.get("last_price"):
+                continue
+            ohlc, traded = v.get("ohlc") or {}, v.get("last_trade_time")
+            out[key] = dict(ltp=float(v["last_price"]), high=ohlc.get("high"), low=ohlc.get("low"),
+                            traded_on=str(traded)[:10] if traded else None)
+        return out
+
+    def minute_candles(self, token: int, start, end) -> list[dict]:
+        """1-minute candles (date, open, high, low, close) from start to end."""
+        return self.kite.historical_data(token, start.replace(tzinfo=None), end.replace(tzinfo=None), "minute")
+
+    def available_funds(self) -> float | None:
+        """Cash free to buy options now. `net` is already reduced by open orders and positions;
+        pledged collateral is taken out because it can't pay an option premium."""
+        margin = self.kite.margins("equity")
+        collateral = float((margin.get("available") or {}).get("collateral") or 0)
+        return float(margin["net"]) - collateral
+
     # ---- orders ----------------------------------------------------------------
     def place_entry(self, inst: Instrument, quantity: int, product: str, order_type: str,
                     price: float, trigger_price: float | None, tag: str) -> str:
@@ -165,8 +187,9 @@ class PaperBroker:
 
     name = "paper"
 
-    def __init__(self, market_data: KiteBroker | None):
+    def __init__(self, market_data: KiteBroker | None, funds: float | None = None):
         self.market = market_data
+        self.funds = funds            # None = unlimited
         self._orders: dict[str, dict] = {}
         self._gtts: dict[str, dict] = {}
         self._ids = itertools.count(1)
@@ -188,6 +211,30 @@ class PaperBroker:
         if not self.market:
             raise BrokerError("offline paper mode has no live prices")
         return self.market.ltp(inst)
+
+    def day_quotes(self, insts: list[Instrument]) -> dict[str, dict]:
+        if not self.market:
+            raise BrokerError("offline paper mode has no live prices")
+        return self.market.day_quotes(insts)
+
+    def minute_candles(self, token: int, start, end) -> list[dict]:
+        if not self.market:
+            raise BrokerError("offline paper mode has no live prices")
+        return self.market.minute_candles(token, start, end)
+
+    def available_funds(self) -> float | None:
+        if self.funds is None:
+            return None
+        with self._lock:
+            free = self.funds
+            for o in self._orders.values():
+                if o["side"] == "SELL":
+                    free += o["filled_quantity"] * o["average_price"]
+                else:
+                    free -= o["filled_quantity"] * o["average_price"]
+                    if o["status"] not in TERMINAL:
+                        free -= (o["quantity"] - o["filled_quantity"]) * o["price"]
+            return free
 
     def _new_id(self, prefix: str) -> str:
         return f"{prefix}{now_ist():%H%M%S}{next(self._ids):04d}"

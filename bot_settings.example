@@ -36,6 +36,13 @@ TELEGRAM_CHANNEL_ID=@your_signal_channel
 
 # ---- Trade parameters ------------------------------------------------
 LOTS_PER_TRADE=1
+# Not enough money for LOTS_PER_TRADE: the bot buys as many lots as the free funds cover, but skips the
+# call if that is fewer than this
+# MIN_LOTS_PER_TRADE=1
+# Rupees to always leave unused in the account
+# FUNDS_RESERVE=0
+# Paper mode only: simulated balance, to test the funds rules (blank = unlimited)
+# PAPER_FUNDS=200000
 # Live mode requires NRML (the exit GTT is NRML)
 ORDER_PRODUCT=NRML
 # Entry: BUY SL, trigger = signal price, limit = trigger + buffer
@@ -103,6 +110,13 @@ TELEGRAM_ALERTS=true
 # Optional safety cap on quantity per order
 # MAX_QTY_PER_ORDER=1800
 POLL_INTERVAL_SECONDS=2
+
+# ---- Premium tracking ------------------------------------------------
+# Records how high EVERY call goes before it falls to its SL, bought or not, also after the target was
+# hit and the trade closed (ends at MARKET_CLOSE if the SL is never hit). Reads prices only.
+# See the premium_tracking table, or: python run_bot.py --report
+# TRACK_PREMIUM=true
+# PREMIUM_TRACK_SECONDS=5
 
 # ---- Files -----------------------------------------------------------
 # SQLite database with every signal, trade and action (open it with "DB Browser for SQLite")

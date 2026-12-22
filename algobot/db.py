@@ -4,6 +4,7 @@
     SignalRepository   - each Telegram message and what the bot decided about it
     TradeRepository    - one row per trade (same methods the old JSON store had)
     EventRepository    - timeline of actions: orders, fills, GTTs, chase steps, alerts
+    PremiumRepository  - how high each call went before its SL, one readable row per call
     Reports            - P&L and statistics for --report
 
 Only this module contains SQL. Moving to Postgres later means changing this file only.
@@ -28,6 +29,58 @@ logger = logging.getLogger(__name__)
 
 def _now() -> str:
     return now_ist().isoformat(timespec="milliseconds")
+
+
+# One row per call read from Telegram, bought or not. Times are IST; prices are option premiums in rupees.
+PREMIUM_COLUMNS = {
+    "day": "TEXT NOT NULL",            # 2026-12-22
+    "call": "TEXT NOT NULL",           # NIFTY 25650 CE
+    "call_time": "TEXT",               # when the message came
+    "status": "TEXT NOT NULL",         # WAITING / TRACKING / SL_HIT / MARKET_CLOSE / ENTRY_NOT_REACHED /
+                                       # INCOMPLETE (bot went off) / NOT_TRACKED (after market close)
+    "summary": "TEXT",                 # the whole story in one sentence
+    "bot_bought": "TEXT",              # YES / NO
+    "not_bought_reason": "TEXT",
+    "signal_entry": "REAL",            # entry, SL and target of the call
+    "stoploss": "REAL",
+    "target": "REAL",
+    "start_price": "REAL",             # points are counted from here: the bot's buy price, or the entry if not bought
+    "started_at": "TEXT",
+    "target_hit": "TEXT",              # YES / NO
+    "target_hit_at": "TEXT",
+    "highest_premium": "REAL",         # highest price between the start and the SL / market close
+    "highest_points": "REAL",          # highest_premium - start_price
+    "highest_percent": "REAL",
+    "highest_at": "TEXT",
+    "ended_at": "TEXT",                # when the SL was hit, or market close
+    "exit_price": "REAL",              # where the bot actually sold (bought calls only, as are the next 8)
+    "exited_at": "TEXT",
+    "exit_reason": "TEXT",
+    "trade_points": "REAL",            # exit_price - start_price
+    "trade_pnl": "REAL",
+    "points_missed": "REAL",           # highest_premium - exit_price
+    "rupees_missed": "REAL",           # points_missed x quantity
+    "lots": "REAL",
+    "quantity": "INTEGER",
+    "note": "TEXT",
+    "sl_trigger": "REAL",              # the bot's SL trigger; tracking ends when this is touched
+    "last_premium": "REAL",
+    "last_checked_at": "TEXT",
+    "day_high_seen": "REAL",
+    "day_low_seen": "REAL",
+    "underlying": "TEXT",
+    "strike": "INTEGER",
+    "option_type": "TEXT",
+    "tradingsymbol": "TEXT",
+    "exchange": "TEXT",
+    "instrument_token": "INTEGER",
+    "lot_size": "INTEGER",
+    "mode": "TEXT NOT NULL",           # live / paper
+    "signal_ids": "TEXT",              # -> signals.id (several if the call was posted again)
+    "call_id": "TEXT PRIMARY KEY",
+}
+PREMIUM_TABLE = "CREATE TABLE IF NOT EXISTS premium_tracking (" + ", ".join(
+    f'"{k}" {v}' for k, v in PREMIUM_COLUMNS.items()) + ")"
 
 
 # ----------------------------------------------------------------------------- database
@@ -107,6 +160,7 @@ class Database:
                         details   TEXT
                     )""")
                 c.execute("CREATE INDEX IF NOT EXISTS ix_events_trade ON events(trade_id)")
+            c.execute(PREMIUM_TABLE)
             c.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
         self._sync_trade_columns()
 
@@ -284,6 +338,43 @@ class EventRepository:
         return self.db.query("SELECT * FROM events WHERE trade_id=? ORDER BY id", (trade_id,))
 
 
+# ----------------------------------------------------------------------------- premium tracking
+class PremiumRepository:
+    def __init__(self, db: Database, mode: str):
+        self.db = db
+        self.mode = mode
+
+    @staticmethod
+    def blank() -> dict:
+        return dict.fromkeys(PREMIUM_COLUMNS)
+
+    def save(self, row: dict) -> None:
+        cols = list(PREMIUM_COLUMNS)
+        with self.db.transaction() as c:
+            c.execute(f"""INSERT INTO premium_tracking ({", ".join(f'"{k}"' for k in cols)})
+                          VALUES ({", ".join("?" * len(cols))}) ON CONFLICT(call_id) DO UPDATE SET
+                          {", ".join(f'"{k}"=excluded."{k}"' for k in cols if k != "call_id")}""",
+                      [row[k] for k in cols])
+
+    def for_day(self, day: str) -> list[dict]:
+        return [dict(r) for r in self.db.query(
+            "SELECT * FROM premium_tracking WHERE day=? AND mode=? ORDER BY call_time, call_id", (day, self.mode))]
+
+    def open_before(self, day: str) -> list[dict]:
+        return [dict(r) for r in self.db.query(
+            "SELECT * FROM premium_tracking WHERE status IN ('WAITING', 'TRACKING') AND day < ? AND mode=?",
+            (day, self.mode))]
+
+    def signals(self, day: str) -> list[sqlite3.Row]:
+        """Every call understood by the bot on this day, whatever it decided to do with it."""
+        return self.db.query("SELECT * FROM signals WHERE mode=? AND parsed_ok=1 AND substr(received_at, 1, 10)=? "
+                             "ORDER BY id", (self.mode, day))
+
+    def decision(self, signal_id: int) -> dict | None:
+        rows = self.db.query("SELECT decision, decision_reason FROM signals WHERE id=?", (signal_id,))
+        return dict(rows[0]) if rows else None
+
+
 # ----------------------------------------------------------------------------- reports
 class Reports:
     def __init__(self, db: Database, mode: str):
@@ -339,6 +430,8 @@ class Reports:
             for r in by_exit:
                 lines.append(f"  {r['n']:>3} x {r['reason'][:70]}  (P&L {r['pnl']})")
 
+        lines += self._premium_lines(since)
+
         slip = q("""SELECT
                       AVG(CASE WHEN market_entry = 0 THEN avg_fill_price - entry_trigger END) AS trig_slip,
                       AVG(CASE WHEN market_entry = 1 THEN avg_fill_price - ltp_at_signal END) AS mkt_slip,
@@ -368,6 +461,32 @@ class Reports:
             for r in review:
                 lines.append(f"  {r['created_at']} {r['tradingsymbol']}: {(r['note'] or '')[:90]}")
         return "\n".join(lines)
+
+    TARGETS = (10, 15, 20, 25, 30, 40, 50, 75, 100)
+
+    def _premium_lines(self, since: str) -> list[str]:
+        rows = self.db.query("SELECT * FROM premium_tracking WHERE mode=? AND day >= ? ORDER BY day, call_time",
+                             (self.mode, since))
+        if not rows:
+            return []
+        lines = ["\nHow far every call went before its SL"]
+        lines += [f"  {r['day']}  {r['call']}: {r['summary']}" for r in rows]
+        for index in sorted({r["underlying"] for r in rows}):
+            done = [r for r in rows if r["underlying"] == index and r["status"] in ("SL_HIT", "MARKET_CLOSE")]
+            if not done:
+                continue
+            avg = sum(r["highest_points"] for r in done) / len(done)
+            lines.append(f"\n{index}: what each target would have made ({len(done)} finished calls, "
+                         f"average highest {avg:+.1f} points)")
+            for target in self.TARGETS:
+                hit = [r for r in done if r["highest_points"] >= target]
+                missed = [r for r in done if r["highest_points"] < target]
+                total = target * len(hit) + sum(
+                    (r["sl_trigger"] if r["status"] == "SL_HIT" else r["last_premium"]) - r["start_price"] for r in missed)
+                lines.append(f"  target +{target:<3}  hit {len(hit):>3} of {len(done):<3} "
+                             f"({100 * len(hit) / len(done):>3.0f}%)  total {total:+.1f} points per unit")
+            lines.append("  (before charges and slippage; missed targets count as SL, or the closing price)")
+        return lines
 
 
 def _fmt(value) -> str:

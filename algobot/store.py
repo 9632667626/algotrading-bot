@@ -58,6 +58,7 @@ class Trade:
     lot_size: int | None = None
     tick_size: float | None = None
     quantity: int | None = None
+    requested_lots: int | None = None     # configured lots, set only when funds reduced the order
     entry_order_id: str | None = None
     entry_order_type: str | None = None
     entry_limit: float | None = None

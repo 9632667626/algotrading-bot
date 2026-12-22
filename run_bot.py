@@ -32,10 +32,11 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from algobot.brokers import BrokerError, KiteBroker, PaperBroker
 from algobot.config import load_settings
-from algobot.db import Database, EventRepository, Reports, SignalRepository, TradeRepository
+from algobot.db import Database, EventRepository, PremiumRepository, Reports, SignalRepository, TradeRepository
 from algobot.instruments import InstrumentResolver
 from algobot.kite_token import TokenProvider, kite_login_url
 from algobot.config import now_ist
+from algobot.premium_tracker import PremiumTracker
 from algobot.signal_parser import parse_signal
 from algobot.telegram_source import run_listener
 from algobot.trade_manager import TradeManager
@@ -115,7 +116,7 @@ def build_broker(settings, token: str | None):
             market = None
     else:
         logger.warning("Paper mode WITHOUT live prices (no Kite token). Entries fill at the trigger instantly.")
-    broker = PaperBroker(market)
+    broker = PaperBroker(market, funds=settings.paper_funds)
     return broker, (InstrumentResolver(market.instruments) if market else None)
 
 
@@ -206,7 +207,7 @@ async def run(settings) -> int:
     if listener.done():
         listener.result()  # raises the Telegram error
 
-    db = manager = None
+    db = manager = tracker = None
     try:
         token = await obtain_token(settings, notify)
         if token is None and settings.is_live:
@@ -222,6 +223,9 @@ async def run(settings) -> int:
         manager.notifier = notifier["fn"]
         holder["manager"] = manager
         await manager.start()
+        tracker = PremiumTracker(settings, broker, resolver, trades,
+                                 PremiumRepository(db, settings.trade_mode), notify)
+        tracker.start()
         logger.info("Bot ready | mode=%s | lots=%s | product=%s | target=+%s | entry buffer=%s | cutoff=%s",
                     settings.trade_mode.upper(), settings.lots_per_trade, settings.order_product,
                     settings.target_points, settings.entry_limit_buffer, settings.entry_cancel_time.strftime("%H:%M"))
@@ -230,6 +234,8 @@ async def run(settings) -> int:
         ready.set()
         await listener
     finally:
+        if tracker is not None:
+            await tracker.stop()
         if manager is not None:
             await manager.stop()
             summary = manager.summary()

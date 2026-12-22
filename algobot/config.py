@@ -120,6 +120,11 @@ class Settings:
     max_qty_per_order: int | None
     max_lots_per_order: int            # exchange freeze limit in lots; bigger calls are split (0 = never split)
     poll_interval_seconds: float
+    min_lots_per_trade: int = 1        # funds cover fewer lots than this: skip the call
+    funds_reserve: float = 0.0         # rupees to always leave unused in the account
+    track_premium: bool = True         # record how high each call goes before its SL (reads prices only)
+    premium_track_seconds: float = 5.0
+    paper_funds: float | None = None   # paper mode: simulated balance (None = unlimited)
 
     # Per-underlying overrides, e.g. {"SENSEX": {"target_points": 20.0}}; see for_underlying()
     overrides: dict = field(default_factory=dict)
@@ -148,6 +153,12 @@ class Settings:
             problems.append("MAX_LOTS_PER_ORDER cannot be negative")
         if self.lots_per_trade < 1:
             problems.append("LOTS_PER_TRADE must be at least 1")
+        if not 1 <= self.min_lots_per_trade <= max(1, self.lots_per_trade):
+            problems.append("MIN_LOTS_PER_TRADE must be between 1 and LOTS_PER_TRADE")
+        if self.premium_track_seconds < 1:
+            problems.append("PREMIUM_TRACK_SECONDS must be at least 1")
+        if self.funds_reserve < 0:
+            problems.append("FUNDS_RESERVE cannot be negative")
         if self.entry_limit_buffer <= 0:
             problems.append("ENTRY_LIMIT_BUFFER must be greater than 0")
         if self.sl_trigger_offset < 0:
@@ -188,7 +199,7 @@ PER_UNDERLYING = {
     "lots_per_trade": int, "entry_limit_buffer": float, "target_points": float, "sl_trigger_offset": float,
     "sl_limit_buffer": float, "max_chase_points": float, "market_entry_buffer": float,
     "market_entry_timeout_seconds": int, "exit_chase_offset": float, "max_qty_per_order": int,
-    "max_lots_per_order": int,
+    "max_lots_per_order": int, "min_lots_per_trade": int,
 }
 # Exchange freeze limits (max lots in one order). Override with e.g. NIFTY_MAX_LOTS_PER_ORDER=27.
 DEFAULT_OVERRIDES = {"NIFTY": {"max_lots_per_order": 27}, "SENSEX": {"max_lots_per_order": 50}}
@@ -261,6 +272,11 @@ def load_settings(env_file: Path | None = None) -> Settings:
         max_qty_per_order=int(max_qty) if max_qty else None,
         max_lots_per_order=_int("MAX_LOTS_PER_ORDER", 0),
         poll_interval_seconds=_float("POLL_INTERVAL_SECONDS", 2.0),
+        min_lots_per_trade=_int("MIN_LOTS_PER_TRADE", 1),
+        funds_reserve=_float("FUNDS_RESERVE", 0.0),
+        track_premium=_bool("TRACK_PREMIUM", True),
+        premium_track_seconds=_float("PREMIUM_TRACK_SECONDS", 5.0),
+        paper_funds=_float("PAPER_FUNDS", 0.0) or None,
         overrides=_load_overrides(),
         db_file=Path(_get("DB_FILE", str(PROJECT_ROOT / "data" / "algobot.db"))),
         state_file=Path(_get("STATE_FILE", str(PROJECT_ROOT / "data" / "trades.json"))),
