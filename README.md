@@ -56,6 +56,14 @@ Every step is logged to the console and `logs/algobot.log`, and stored in the da
 
 **NEEDS_REVIEW** in the log means a position may be unprotected or not exited. Open Kite and fix it by hand.
 
+## SENSEX
+
+SENSEX calls (e.g. `Sensex 85000CE / Good Above @ 250 / Sl : 230`) work exactly like NIFTY calls. The bot
+looks the option up on BSE's F&O segment (BFO), uses Kite's SENSEX lot size, and places the entry, GTT and
+exits on BFO. NIFTY and SENSEX calls can run at the same time. Any trade setting can be different for
+SENSEX by prefixing it, e.g. `SENSEX_TARGET_POINTS=20` (see `bot_settings.example`). Your Zerodha account
+needs the BSE F&O segment enabled.
+
 ## Database (`data/algobot.db`, SQLite)
 
 All database code is in `algobot/db.py`; the trading logic has no SQL.

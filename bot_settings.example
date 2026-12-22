@@ -81,6 +81,15 @@ EXIT_CHASE_OFFSET=1
 # Exit must be filled and the position flat within this time, or NEEDS_REVIEW (+ Telegram alert)
 EXIT_FILL_TIMEOUT_SECONDS=60
 
+# ---- Per-underlying settings (NIFTY, SENSEX, ...) -------------------
+# Any of these can be set per underlying by prefixing the name; otherwise the values above apply:
+#   LOTS_PER_TRADE, ENTRY_LIMIT_BUFFER, TARGET_POINTS, SL_TRIGGER_OFFSET, SL_LIMIT_BUFFER,
+#   MAX_CHASE_POINTS, MARKET_ENTRY_BUFFER, MARKET_ENTRY_TIMEOUT_SECONDS, EXIT_CHASE_OFFSET, MAX_QTY_PER_ORDER
+# SENSEX options trade on BSE (BFO segment); lot size and tick size come from Kite automatically.
+# SENSEX_TARGET_POINTS=10
+# SENSEX_MAX_CHASE_POINTS=10
+# SENSEX_LOTS_PER_TRADE=1
+
 # ---- Alerts ----------------------------------------------------------
 # Telegram messages for entry placed, filled + GTT, exited (with P&L), skipped, NEEDS_REVIEW
 TELEGRAM_ALERTS=true

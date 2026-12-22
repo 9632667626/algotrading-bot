@@ -250,7 +250,7 @@ class TradeManager:
         if self.signals is not None:
             self.signals.record_parsed(signal_id, signal)
         logger.info("Signal: %s entry>%s SL %s target %s", signal.key, signal.entry_trigger, signal.stoploss,
-                    signal.target if signal.target else f"fill+{self.s.target_points:g}")
+                    signal.target if signal.target else f"fill+{self.s.for_underlying(signal.underlying).target_points:g}")
 
         async with self._signal_lock:  # one signal at a time through the checks
             context = None
@@ -392,8 +392,9 @@ class TradeManager:
         """Move the live OCO GTT to the new SL/target. Returns (ok, message)."""
         inst = self._instrument(trade)
         new_sl = signal.stoploss
-        sl_trigger = inst.round_down(new_sl - self.s.sl_trigger_offset)
-        sl_limit = max(inst.tick_size, inst.round_down(sl_trigger - self.s.sl_limit_buffer))
+        p = self.s.for_underlying(trade.underlying)
+        sl_trigger = inst.round_down(new_sl - p.sl_trigger_offset)
+        sl_limit = max(inst.tick_size, inst.round_down(sl_trigger - p.sl_limit_buffer))
         if signal.target is not None and not trade.market_entry:
             target = inst.round_up(signal.target)
         else:
@@ -492,13 +493,14 @@ class TradeManager:
             self._finish(trade, Status.SKIPPED, f"instrument lookup failed: {exc}", logging.ERROR)
             return
 
-        quantity = self.s.lots_per_trade * inst.lot_size
+        p = self.s.for_underlying(trade.underlying)
+        quantity = p.lots_per_trade * inst.lot_size
         trade.tradingsymbol, trade.exchange = inst.tradingsymbol, inst.exchange
         trade.lot_size, trade.tick_size, trade.quantity = inst.lot_size, inst.tick_size, quantity
         trade.expiry = inst.expiry.isoformat() if inst.expiry else None
-        if self.s.max_qty_per_order and quantity > self.s.max_qty_per_order:
+        if p.max_qty_per_order and quantity > p.max_qty_per_order:
             self._finish(trade, Status.SKIPPED,
-                         f"quantity {quantity} is above MAX_QTY_PER_ORDER {self.s.max_qty_per_order}", logging.ERROR)
+                         f"quantity {quantity} is above MAX_QTY_PER_ORDER {p.max_qty_per_order}", logging.ERROR)
             return
 
         try:
@@ -521,30 +523,30 @@ class TradeManager:
         trade.ltp_at_signal = ltp
 
         if ltp is not None and ltp >= trigger:
-            too_far = self.s.max_chase_points > 0 and ltp - trigger > self.s.max_chase_points
+            too_far = p.max_chase_points > 0 and ltp - trigger > p.max_chase_points
             if self.s.above_trigger_action == "market" and not too_far:
                 # "Market" entry as a marketable LIMIT (LTP + buffer): fills at the best available
                 # price like a market order, but can never fill far above the LTP in a thin option.
                 order_type, trigger_price = "LIMIT", None
-                limit = inst.round_up(ltp + self.s.market_entry_buffer)
+                limit = inst.round_up(ltp + p.market_entry_buffer)
                 trade.market_entry = True
                 logger.info("[%s] LTP %s already above entry %s -> buying at market (LIMIT %s); "
                             "SL stays %s, target = fill + %g", trade.id, ltp, trigger, limit, trade.stoploss,
-                            self.s.target_points)
+                            p.target_points)
             else:
-                reason = (f"{ltp - trigger:g} points above, more than MAX_CHASE_POINTS {self.s.max_chase_points:g}"
+                reason = (f"{ltp - trigger:g} points above, more than MAX_CHASE_POINTS {p.max_chase_points:g}"
                           if too_far else "ABOVE_TRIGGER_ACTION=skip")
                 self._finish(trade, Status.SKIPPED, f"LTP {ltp} already above entry {trigger} ({reason})")
                 return
         else:
             order_type, trigger_price = "SL", trigger
-            limit = inst.round_up(trigger + self.s.entry_limit_buffer)
+            limit = inst.round_up(trigger + p.entry_limit_buffer)
 
         # 3. Place the entry
         trade.entry_order_type, trade.entry_limit = order_type, limit
         trade.entry_placed_at = now_ist().isoformat(timespec="seconds")
         logger.info("[%s] Entry: BUY %s %s qty=%s (%d lot x %d) trigger=%s limit=%s product=%s LTP=%s",
-                    trade.id, order_type, inst.key, quantity, self.s.lots_per_trade, inst.lot_size,
+                    trade.id, order_type, inst.key, quantity, p.lots_per_trade, inst.lot_size,
                     trigger_price, limit, self.s.order_product, ltp)
         try:
             order_id = await asyncio.to_thread(
@@ -628,8 +630,10 @@ class TradeManager:
             placed = dt.datetime.fromisoformat(trade.entry_placed_at) if trade.entry_placed_at else now
             if now.time() >= self.s.entry_cancel_time:
                 cancel_reason = f"entry cutoff {self.s.entry_cancel_time:%H:%M}"
-            elif trade.market_entry and (now - placed).total_seconds() >= self.s.market_entry_timeout_seconds:
-                cancel_reason = (f"market entry not filled within {self.s.market_entry_timeout_seconds}s "
+            elif trade.market_entry and (now - placed).total_seconds() >= self.s.for_underlying(
+                    trade.underlying).market_entry_timeout_seconds:
+                cancel_reason = (f"market entry not filled within "
+                                 f"{self.s.for_underlying(trade.underlying).market_entry_timeout_seconds}s "
                                  f"(price ran above limit {trade.entry_limit})")
             elif filled > 0:
                 if trade.first_partial_at is None:
@@ -661,6 +665,7 @@ class TradeManager:
             return
         self._finish(trade, Status.PROTECTING, None)
         inst = self._instrument(trade)
+        p = self.s.for_underlying(trade.underlying)
 
         if trade.signal_target and not trade.market_entry:
             # A message target is relative to the planned entry; after a market entry above
@@ -668,11 +673,11 @@ class TradeManager:
             target = inst.round_up(trade.signal_target)
             trade.target_source = "message"
         else:
-            target = inst.round_up(avg + self.s.target_points)
-            trade.target_source = f"fill+{self.s.target_points:g}"
+            target = inst.round_up(avg + p.target_points)
+            trade.target_source = f"fill+{p.target_points:g}"
         # e.g. message SL 180 -> trigger 179 (SL_TRIGGER_OFFSET=1) -> sell limit 177 (SL_LIMIT_BUFFER=2)
-        sl_trigger = inst.round_down(trade.stoploss - self.s.sl_trigger_offset)
-        sl_limit = max(inst.tick_size, inst.round_down(sl_trigger - self.s.sl_limit_buffer))
+        sl_trigger = inst.round_down(trade.stoploss - p.sl_trigger_offset)
+        sl_limit = max(inst.tick_size, inst.round_down(sl_trigger - p.sl_limit_buffer))
         trade.target_price = target
         trade.sl_trigger = sl_trigger
         logger.info("[%s] Filled %s @ %s -> OCO: SL %s (limit %s) / target %s", trade.id, filled, avg,
@@ -686,7 +691,7 @@ class TradeManager:
 
         try:
             if ltp <= sl_trigger:
-                price = max(inst.tick_size, inst.round_down(ltp - self.s.sl_limit_buffer))
+                price = max(inst.tick_size, inst.round_down(ltp - p.sl_limit_buffer))
                 oid = await asyncio.to_thread(self.broker.place_exit_now, inst, filled, self.s.order_product, price, trade.id)
                 self._start_exit(trade, oid, f"LTP {ltp} already at/below SL at fill; exit LIMIT @ {price}")
             elif ltp >= target:
@@ -813,7 +818,7 @@ class TradeManager:
 
     async def _maybe_chase_exit(self, trade: Trade, now: dt.datetime, elapsed: float) -> bool:
         """Move the exit LIMIT to LTP - EXIT_CHASE_OFFSET. Returns True if a modify was sent."""
-        s = self.s
+        s = self.s.for_underlying(trade.underlying)
         if trade.exit_chase_count >= s.exit_chase_max_tries or elapsed < s.exit_chase_after_seconds:
             return False
         if self._since_last_chase(trade, now) < s.exit_chase_interval_seconds:

@@ -5,9 +5,10 @@ Every trading knob from the spec lives here so nothing is hard-coded elsewhere.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -119,10 +120,18 @@ class Settings:
     max_qty_per_order: int | None
     poll_interval_seconds: float
 
+    # Per-underlying overrides, e.g. {"SENSEX": {"target_points": 20.0}}; see for_underlying()
+    overrides: dict = field(default_factory=dict)
+
     # Files
-    db_file: Path
-    state_file: Path       # old JSON file, imported into the database once
-    log_file: Path
+    db_file: Path = Path("data/algobot.db")
+    state_file: Path = Path("data/trades.json")   # old JSON file, imported into the database once
+    log_file: Path = Path("logs/algobot.log")
+
+    def for_underlying(self, underlying: str | None) -> "Settings":
+        """Settings with any <UNDERLYING>_<SETTING> overrides applied, e.g. SENSEX_TARGET_POINTS=20."""
+        extra = self.overrides.get((underlying or "").upper())
+        return dataclasses.replace(self, **extra) if extra else self
 
     @property
     def is_live(self) -> bool:
@@ -131,6 +140,9 @@ class Settings:
     def validate(self) -> list[str]:
         """Return a list of problems; empty list means OK."""
         problems = []
+        for u, values in self.overrides.items():
+            sub = dataclasses.replace(self, overrides={}, **values)
+            problems += [f"{u}: {p}" for p in sub.validate() if any(k.upper() in p for k in values)]
         if self.lots_per_trade < 1:
             problems.append("LOTS_PER_TRADE must be at least 1")
         if self.entry_limit_buffer <= 0:
@@ -166,6 +178,25 @@ class Settings:
         if self.entry_cancel_time <= self.market_open:
             problems.append("ENTRY_CANCEL_TIME must be after market open")
         return problems
+
+
+# Settings that can be set per underlying: SENSEX_TARGET_POINTS=20, NIFTY_LOTS_PER_TRADE=2, ...
+PER_UNDERLYING = {
+    "lots_per_trade": int, "entry_limit_buffer": float, "target_points": float, "sl_trigger_offset": float,
+    "sl_limit_buffer": float, "max_chase_points": float, "market_entry_buffer": float,
+    "market_entry_timeout_seconds": int, "exit_chase_offset": float, "max_qty_per_order": int,
+}
+UNDERLYINGS = ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+
+
+def _load_overrides() -> dict:
+    out: dict = {}
+    for u in UNDERLYINGS:
+        for name, cast in PER_UNDERLYING.items():
+            value = _get(f"{u}_{name.upper()}")
+            if value is not None:
+                out.setdefault(u, {})[name] = cast(value)
+    return out
 
 
 def load_settings(env_file: Path | None = None) -> Settings:
@@ -223,6 +254,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         alert_chat=_get("TELEGRAM_ALERT_CHAT"),
         max_qty_per_order=int(max_qty) if max_qty else None,
         poll_interval_seconds=_float("POLL_INTERVAL_SECONDS", 2.0),
+        overrides=_load_overrides(),
         db_file=Path(_get("DB_FILE", str(PROJECT_ROOT / "data" / "algobot.db"))),
         state_file=Path(_get("STATE_FILE", str(PROJECT_ROOT / "data" / "trades.json"))),
         log_file=Path(_get("LOG_FILE", str(PROJECT_ROOT / "logs" / "algobot.log"))),

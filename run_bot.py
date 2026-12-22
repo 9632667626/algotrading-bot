@@ -213,7 +213,7 @@ async def run(settings) -> int:
             return 0
         broker, resolver = build_broker(settings, token)
         if resolver:
-            await asyncio.to_thread(resolver.preload, ("NIFTY",))
+            await asyncio.to_thread(resolver.preload, ("NIFTY", "SENSEX"))
         db, trades = open_database(settings)
         logger.info("Database: %s", settings.db_file)
         manager = TradeManager(settings, broker, resolver, trades,

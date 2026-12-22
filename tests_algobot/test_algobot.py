@@ -68,6 +68,7 @@ class FakeKite:
         self.placed, self.gtts, self.cancelled = [], [], []
         self.order_state = {}
         self.net = {}            # tradingsymbol -> net qty
+        self.sym_exchange = {}
         self.modified = []
         self.gtt_state = {"status": "active", "orders": []}
         self.instrument_rows = {
@@ -84,6 +85,7 @@ class FakeKite:
     def place_order(self, **kw):
         oid = str(len(self.placed) + 100)
         self.placed.append(kw)
+        self.sym_exchange[kw["tradingsymbol"]] = kw["exchange"]
         self.order_state[oid] = dict(order_id=oid, status="TRIGGER PENDING", filled_quantity=0,
                                      average_price=0, tag=kw.get("tag"), status_message=None,
                                      tradingsymbol=kw["tradingsymbol"], transaction_type=kw["transaction_type"])
@@ -106,7 +108,8 @@ class FakeKite:
         self.order_state[order_id]["price"] = price
 
     def positions(self):
-        return {"net": [dict(tradingsymbol=k, exchange="NFO", product="NRML", quantity=v) for k, v in self.net.items()]}
+        return {"net": [dict(tradingsymbol=k, exchange=self.sym_exchange.get(k, "NFO"), product="NRML", quantity=v)
+                        for k, v in self.net.items()]}
 
     # test helpers
     def fill(self, oid, qty, price, status="COMPLETE"):
@@ -789,3 +792,107 @@ def test_entry_change_alert_shows_old_and_new(clock, settings):
     run(go())
     upd = [m for m in sent if "ORDER UPDATED" in m][0]
     assert "entry 180 \u2192 185" in upd and "SL 160 \u2192 170" in upd
+
+
+
+# ----------------------------------------------------------------- SENSEX (BSE, BFO segment)
+@pytest.mark.parametrize("text,expected", [
+    ("Sensex 85000CE\n\nGood Above @ 250\n\nSl : 230", (85000, "CE", 250, 230)),
+    ("SENSEX 85000 PE\nGood Above@310\nSL:290", (85000, "PE", 310, 290)),
+    ("Small Qty ! Risky\n\nSensex 84900pe\n\nGood Above @ 199\nSl - 185", (84900, "PE", 199, 185)),
+    ("sensex 85100 ce buy above 222 sl 205 target 260", (85100, "CE", 222, 205)),
+])
+def test_parser_sensex(text, expected):
+    s = parse_signal(text)
+    assert s and s.underlying == "SENSEX" and (s.strike, s.option_type, s.entry_trigger, s.stoploss) == expected
+
+
+def _sensex_fake():
+    fake = FakeKite()
+    fake.instrument_rows["BFO"] = [
+        row("SENSEX", 85000, "CE", TODAY + dt.timedelta(days=3), exch="BFO", lot=20, sym="SENSEX26D2485000CE"),
+        row("SENSEX", 85000, "CE", TODAY + dt.timedelta(days=10), exch="BFO", lot=20, sym="SENSEX26D3185000CE"),
+    ]
+    fake.ltp_value = 240
+    return fake
+
+
+def test_sensex_full_live_flow_uses_bfo(clock, settings):
+    fake = _sensex_fake()
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Sensex 85000CE\nGood Above @ 250\nSl : 230", "s:1"))
+    assert trade.status == Status.ENTRY_PENDING
+    entry = fake.placed[0]
+    assert entry["exchange"] == "BFO" and entry["tradingsymbol"] == "SENSEX26D2485000CE"   # nearest expiry
+    assert entry["quantity"] == 40 and entry["trigger_price"] == 250                        # 2 lots x 20
+    fake.fill(trade.entry_order_id, 40, 251)
+    fake.ltp_value = 252
+    run(mgr._check_entries())
+    gtt = fake.gtts[0]
+    assert gtt["exchange"] == "BFO" and gtt["trigger_values"] == [229, 261]
+    assert all(o["exchange"] == "BFO" and o["quantity"] == 40 for o in gtt["orders"])
+    fake.add_order("900", "OPEN", sym="SENSEX26D2485000CE")
+    fake.sym_exchange["SENSEX26D2485000CE"] = "BFO"
+    fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": "900"}}}]}
+    run(mgr._check_gtts())
+    fake.fill("900", 40, 261)
+    run(mgr._check_exits())
+    t = mgr.store.trades[trade.id]
+    assert t.status == Status.CLOSED and t.exit_reason == "TARGET" and t.pnl == 400
+
+
+def test_sensex_and_nifty_calls_run_side_by_side(clock, settings):
+    fake = _sensex_fake()
+    mgr = make(settings, fake)
+    fake.ltp_value = 170
+    n = run(mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160", "n:1"))
+    fake.ltp_value = 240
+    s = run(mgr.handle_message("Sensex 85000CE Good Above @ 250 Sl : 230", "s:1"))
+    assert n.status == s.status == Status.ENTRY_PENDING
+    assert [p["exchange"] for p in fake.placed] == ["NFO", "BFO"]
+
+
+def test_sensex_untracked_position_check_uses_bfo(clock, settings):
+    fake = _sensex_fake()
+    fake.net["SENSEX26D2485000CE"] = 20
+    fake.sym_exchange["SENSEX26D2485000CE"] = "BFO"
+    mgr = make(settings, fake)
+    trade = run(mgr.handle_message("Sensex 85000CE Good Above @ 250 Sl : 230"))
+    assert trade.status == Status.SKIPPED and not fake.placed
+
+
+def test_per_underlying_overrides(clock, tmp_path, monkeypatch, settings):
+    monkeypatch.setenv("SENSEX_TARGET_POINTS", "25")
+    monkeypatch.setenv("SENSEX_MAX_CHASE_POINTS", "30")
+    monkeypatch.setenv("SENSEX_LOTS_PER_TRADE", "1")
+    monkeypatch.setenv("ABOVE_TRIGGER_ACTION", "market")
+    s2 = load_settings(tmp_path / "none.env")
+    assert s2.validate() == []
+    assert s2.for_underlying("SENSEX").target_points == 25 and s2.for_underlying("NIFTY").target_points == 10
+    fake = _sensex_fake()
+    fake.ltp_value = 270                      # 20 above entry: allowed for SENSEX (30), not for NIFTY (10)
+    mgr = make(s2, fake)
+    trade = run(mgr.handle_message("Sensex 85000CE Good Above @ 250 Sl : 230"))
+    assert trade.status == Status.ENTRY_PENDING and fake.placed[0]["quantity"] == 20
+    fake.fill(trade.entry_order_id, 20, 271)
+    fake.ltp_value = 272
+    run(mgr._check_entries())
+    assert fake.gtts[0]["trigger_values"][1] == 296                                     # 271 + 25
+
+
+def test_bad_override_is_reported(tmp_path, monkeypatch, settings):
+    monkeypatch.setenv("SENSEX_TARGET_POINTS", "0")
+    assert any("SENSEX" in p and "TARGET_POINTS" in p for p in load_settings(tmp_path / "x.env").validate())
+
+
+def test_preload_failure_is_not_fatal(clock):
+    calls = []
+
+    def fetch(exchange):
+        calls.append(exchange)
+        if exchange == "BFO":
+            raise RuntimeError("BFO down")
+        return [row("NIFTY", 23500, "PE", TODAY)]
+    r = InstrumentResolver(fetch)
+    r.preload(("NIFTY", "SENSEX"))
+    assert sorted(calls) == ["BFO", "NFO"]

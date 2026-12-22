@@ -90,8 +90,13 @@ class InstrumentResolver:
             return rows
 
     def preload(self, underlyings=("NIFTY",)) -> None:
-        for exchange in {EXCHANGE_FOR[u] for u in underlyings if u in EXCHANGE_FOR}:
-            self._rows(exchange)
+        """Download instrument lists at startup. A failure here is logged, not fatal: the list is
+        fetched again when the first signal for that exchange arrives."""
+        for exchange in sorted({EXCHANGE_FOR[u] for u in underlyings if u in EXCHANGE_FOR}):
+            try:
+                self._rows(exchange)
+            except Exception as exc:
+                logger.warning("Could not preload %s instruments (%s); will retry on the first signal", exchange, exc)
 
     def resolve(self, underlying: str, strike: int, option_type: str) -> Instrument:
         """Nearest expiry (today or later) option for the given strike/type."""
