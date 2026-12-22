@@ -317,6 +317,19 @@ class Reports:
             lines.append(f"  TOTAL       trades {total_trades:>3}  win rate {100 * total_wins / total_trades:.0f}%"
                          f"  P&L {round(total_pnl, 2)}")
 
+        by_index = q("""SELECT underlying, COUNT(*) AS trades,
+                           SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
+                           ROUND(COALESCE(SUM(pnl), 0), 2) AS pnl
+                        FROM trades WHERE mode=? AND status='CLOSED' AND created_at >= ?
+                        GROUP BY underlying ORDER BY underlying""", (self.mode, since))
+        if by_index:
+            tags = {"NIFTY": "\U0001f537 NIFTY", "SENSEX": "\U0001f536 SENSEX"}
+            lines.append("\nBy index")
+            for r in by_index:
+                rate = 100 * (r["wins"] or 0) / r["trades"] if r["trades"] else 0
+                lines.append(f"  {tags.get(r['underlying'], r['underlying']):<10} trades {r['trades']:>3}  "
+                             f"win rate {rate:.0f}%  P&L {r['pnl']}")
+
         by_exit = q("""SELECT COALESCE(exit_reason, '?') AS reason, COUNT(*) AS n, ROUND(SUM(pnl), 2) AS pnl
                        FROM trades WHERE mode=? AND status='CLOSED' AND created_at >= ?
                        GROUP BY reason ORDER BY n DESC""", (self.mode, since))

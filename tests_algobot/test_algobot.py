@@ -696,7 +696,7 @@ def test_sl_hit_alert_is_red_with_day_pnl(clock, settings):
         await asyncio.sleep(0)
     run(go())
     closed = [m for m in sent if "STOPLOSS HIT" in m]
-    assert closed and closed[0].startswith("\U0001f534\U0001f534\U0001f534")
+    assert closed and closed[0].startswith("\U0001f537 NIFTY\n\U0001f534\U0001f534\U0001f534")
     assert "-\u20b93,600.00" in closed[0] and "Today's P&L" in closed[0] and "0W / 1L" in closed[0]
 
 
@@ -713,7 +713,7 @@ def test_target_hit_alert_is_green(clock, settings):
         await asyncio.sleep(0)
     run(go())
     closed = [m for m in sent if "TARGET HIT" in m][0]
-    assert closed.startswith("\U0001f7e2\U0001f7e2\U0001f7e2") and "+\u20b91,500.00" in closed and "1W / 0L" in closed
+    assert closed.startswith("\U0001f537 NIFTY\n\U0001f7e2\U0001f7e2\U0001f7e2") and "+\u20b91,500.00" in closed and "1W / 0L" in closed
     assert "\U0001f7e2" in mgr.summary() and "+\u20b91,500.00" in mgr.summary()
 
 
@@ -916,3 +916,40 @@ def test_sensex_user_example_market_entry_target_30(clock, tmp_path, monkeypatch
     run(mgr._check_entries())
     gtt = fake.gtts[0]
     assert gtt["trigger_values"] == [209, 286] and [o["price"] for o in gtt["orders"]] == [207, 286]
+
+
+def test_index_tags_on_alerts_summary_and_report(clock, tmp_path, monkeypatch, settings):
+    monkeypatch.setenv("ABOVE_TRIGGER_ACTION", "skip")
+    fake = FakeKite()
+    fake.instrument_rows["BFO"] = [row("SENSEX", 74400, "CE", TODAY + dt.timedelta(days=2), exch="BFO", lot=20,
+                                       sym="SENSEX26D2374400CE")]
+    mgr = make(settings, fake)
+    sent = _alerts(mgr)
+
+    async def go():
+        fake.ltp_value = 170
+        n = await mgr.handle_message("Nifty 23500PE Good Above @ 180 Sl : 160", "n:1")
+        fake.ltp_value = 240
+        s = await mgr.handle_message("Sensex 74400CE Good Above @ 250 Sl : 210", "s:1")
+        for t, fill, ex_id, exit_px, sym in ((n, 181, "n1", 191, None), (s, 251, "s1", 208, "SENSEX26D2374400CE")):
+            fake.fill(t.entry_order_id, t.quantity, fill)
+            fake.ltp_value = fill + 1
+            await mgr._check_entries()
+            fake.add_order(ex_id, "OPEN", sym=sym)
+            if sym:
+                fake.sym_exchange[sym] = "BFO"
+            fake.gtt_state = {"status": "triggered", "orders": [{"result": {"order_result": {"order_id": ex_id}}}]}
+            await mgr._check_gtts()
+            fake.fill(ex_id, t.quantity, exit_px)
+            await mgr._check_exits()
+        await asyncio.sleep(0)
+    run(go())
+    nifty_tp = [m for m in sent if "TARGET HIT" in m][0]
+    sensex_sl = [m for m in sent if "STOPLOSS HIT" in m][0]
+    assert nifty_tp.startswith("\U0001f537 NIFTY\n") and sensex_sl.startswith("\U0001f536 SENSEX\n")
+    assert all(m.startswith(("\U0001f537 NIFTY", "\U0001f536 SENSEX")) for m in sent)
+    assert "\U0001f537 NIFTY +\u20b91,500.00 | \U0001f536 SENSEX -\u20b91,720.00" in sensex_sl
+    summary = mgr.summary()
+    assert "\U0001f537 NIFTY \U0001f7e2" in summary and "\U0001f536 SENSEX \U0001f534" in summary
+    rep = Reports(mgr.store.db, "live").text(30)
+    assert "By index" in rep and "\U0001f536 SENSEX" in rep

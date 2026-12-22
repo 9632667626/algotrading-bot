@@ -75,8 +75,8 @@ class TradeManager:
         if note:
             trade.note = note
         self.store.save(trade)
-        logger.log(level, "[%s] %s %s -> %s%s", trade.id, trade.signal_key, trade.tradingsymbol or "",
-                   status, f" | {note}" if note else "")
+        logger.log(level, "%s [%s] %s %s -> %s%s", self.index_tag(trade.underlying), trade.id, trade.signal_key,
+                   trade.tradingsymbol or "", status, f" | {note}" if note else "")
         self._event(f"STATUS_{status}", trade, note=note)
         if status in self.ALERT_STATUSES:
             self._alert(trade, status, note)
@@ -89,6 +89,13 @@ class TradeManager:
                         **{k: v for k, v in details.items() if v is not None})
 
     # ------------------------------------------------------------------ alerts / P&L
+    INDEX_TAGS = {"NIFTY": "\U0001f537 NIFTY", "SENSEX": "\U0001f536 SENSEX"}
+
+    @classmethod
+    def index_tag(cls, underlying: str | None) -> str:
+        u = (underlying or "").upper()
+        return cls.INDEX_TAGS.get(u, f"\u25ab\ufe0f {u}" if u else "")
+
     WIN_LABELS = {"TARGET", "IMMEDIATE_TARGET"}
     LOSS_LABELS = {"STOPLOSS", "IMMEDIATE_SL"}
 
@@ -105,14 +112,19 @@ class TradeManager:
         closed = [t for t in self.store.trades.values()
                   if self._mine(t) and t.status == Status.CLOSED and (t.exited_at or t.created_at)[:10] == today]
         pnls = [t.pnl for t in closed if t.pnl is not None]
-        return {"total": round(sum(pnls), 2), "trades": len(closed),
+        by_index: dict[str, float] = {}
+        for t in closed:
+            if t.pnl is not None:
+                by_index[t.underlying] = round(by_index.get(t.underlying, 0.0) + t.pnl, 2)
+        return {"total": round(sum(pnls), 2), "trades": len(closed), "by_index": by_index,
                 "wins": sum(1 for p in pnls if p > 0), "losses": sum(1 for p in pnls if p <= 0)}
 
     def _day_line(self) -> str:
         d = self.day_pnl()
         icon = "\U0001f7e2" if d["total"] > 0 else "\U0001f534" if d["total"] < 0 else "\u26aa"
+        split = " | ".join(f"{self.index_tag(u)} {self._money(v)}" for u, v in sorted(d["by_index"].items()))
         return (f"\U0001f4ca Today's P&L: {icon} {self._money(d['total'])}  "
-                f"({d['trades']} closed: {d['wins']}W / {d['losses']}L)")
+                f"({d['trades']} closed: {d['wins']}W / {d['losses']}L)" + (f"\n     {split}" if split else ""))
 
     def _closed_text(self, trade: Trade) -> str:
         label = trade.exit_reason or ""
@@ -124,6 +136,7 @@ class TradeManager:
             head = "\u26aa TRADE CLOSED"
         pts = f"{trade.pnl_points:+.2f} pts x {trade.filled_quantity}" if trade.pnl_points is not None else ""
         return "\n".join([
+            self.index_tag(trade.underlying),
             f"{head}  [{self.s.trade_mode.upper()}]",
             f"{trade.tradingsymbol}",
             f"Entry {trade.avg_fill_price} \u2192 Exit {trade.exit_price}  ({pts})",
@@ -132,6 +145,10 @@ class TradeManager:
         ])
 
     def _send(self, text: str, trade: Trade | None = None) -> None:
+        if trade is not None:
+            tag = self.index_tag(trade.underlying)
+            if tag and not text.startswith(tag):
+                text = f"{tag}\n{text}"
         if not (self.notifier and self.s.alerts_enabled):
             return
 
@@ -249,7 +266,7 @@ class TradeManager:
             return None
         if self.signals is not None:
             self.signals.record_parsed(signal_id, signal)
-        logger.info("Signal: %s entry>%s SL %s target %s", signal.key, signal.entry_trigger, signal.stoploss,
+        logger.info("%s Signal: %s entry>%s SL %s target %s", self.index_tag(signal.underlying), signal.key, signal.entry_trigger, signal.stoploss,
                     signal.target if signal.target else f"fill+{self.s.for_underlying(signal.underlying).target_points:g}")
 
         async with self._signal_lock:  # one signal at a time through the checks
@@ -266,7 +283,8 @@ class TradeManager:
                         return None
                     current = (f"entry {existing.entry_trigger:g} | SL {existing.stoploss:g}"
                                + (f" | target {existing.signal_target:g}" if existing.signal_target else ""))
-                    text = (f"\U0001f501 DUPLICATE CALL IGNORED  [{self.s.trade_mode.upper()}]\n"
+                    text = (f"{self.index_tag(signal.underlying)}\n"
+                            f"\U0001f501 DUPLICATE CALL IGNORED  [{self.s.trade_mode.upper()}]\n"
                             f"Call: {self._call_text(signal)}\n"
                             f"Already running: {existing.tradingsymbol or existing.signal_key} ({existing.status}) "
                             f"{current}  [trade {existing.id}]")
@@ -369,19 +387,22 @@ class TradeManager:
         elif trade.status == Status.PROTECTED:
             ok, applied = await self._modify_gtt(trade, signal)
             if not ok:
-                text = (f"\u26a0\ufe0f UPDATE NOT APPLIED  [{mode}] {trade.tradingsymbol}\n{note}\n{applied}")
+                text = (f"{self.index_tag(trade.underlying)}\n"
+                        f"\u26a0\ufe0f UPDATE NOT APPLIED  [{mode}] {trade.tradingsymbol}\n{note}\n{applied}")
                 logger.warning("%s", text.replace("\n", " | "))
                 self._send(text, trade)
                 self._decide(signal_id, "UPDATE_FAILED", applied, trade.id)
                 return
         else:
-            text = (f"\u26a0\ufe0f UPDATE IGNORED  [{mode}] {trade.tradingsymbol}\n{note}\n"
+            text = (f"{self.index_tag(trade.underlying)}\n"
+                    f"\u26a0\ufe0f UPDATE IGNORED  [{mode}] {trade.tradingsymbol}\n{note}\n"
                     f"Trade is {trade.status} (exit in progress)")
             logger.warning("%s", text.replace("\n", " | "))
             self._send(text, trade)
             self._decide(signal_id, "UPDATE_IGNORED", f"trade {trade.status}", trade.id)
             return
-        text = (f"\u270f\ufe0f ORDER UPDATED  [{mode}] {trade.tradingsymbol or trade.signal_key} ({trade.status})\n"
+        text = (f"{self.index_tag(trade.underlying)}\n"
+                f"\u270f\ufe0f ORDER UPDATED  [{mode}] {trade.tradingsymbol or trade.signal_key} ({trade.status})\n"
                 f"Call: {self._call_text(signal)}\n{note}\n{applied}")
         logger.info("%s", text.replace("\n", " | "))
         self._event("TRADE_UPDATED", trade, change=note, applied=applied)
@@ -858,6 +879,6 @@ class TradeManager:
                 icon = {"NEEDS_REVIEW": "\U0001f6a8", "SKIPPED": "\u23ed", "NO_FILL": "\u2716\ufe0f",
                         "REPLACED": "\u270f\ufe0f"}.get(t.status, "\u23f3")
             pnl = f" {self._money(t.pnl)}" if t.pnl is not None else ""
-            lines.append(f"{icon} {t.tradingsymbol or t.signal_key} {t.status}"
+            lines.append(f"{self.index_tag(t.underlying)} {icon} {t.tradingsymbol or t.signal_key} {t.status}"
                          f"{f' {t.exit_reason}' if t.status == Status.CLOSED else ''}{pnl}  [{t.id}]")
         return "\n".join(lines + [self._day_line()])
