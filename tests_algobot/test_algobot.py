@@ -139,7 +139,7 @@ def clock(monkeypatch):
 def settings(tmp_path, monkeypatch):
     for k, v in dict(TRADE_MODE="live", TELEGRAM_CHANNEL_ID="@x", TELEGRAM_API_ID="1", TELEGRAM_API_HASH="h",
                      KITE_API_KEY="k", KITE_ACCESS_TOKEN="t", LOTS_PER_TRADE="2", ORDER_PRODUCT="NRML",
-                     ENTRY_LIMIT_BUFFER="2", TARGET_POINTS="10", SL_LIMIT_BUFFER="2", ENTRY_CANCEL_TIME="15:15",
+                     ENTRY_TRIGGER_OFFSET="0", ENTRY_LIMIT_BUFFER="2", TARGET_POINTS="10", SL_LIMIT_BUFFER="2", ENTRY_CANCEL_TIME="15:15",
                      STATE_FILE=str(tmp_path / "t.json"), LOG_FILE=str(tmp_path / "l.log"),
                      DB_FILE=str(tmp_path / "bot.db"),
                      PARTIAL_FILL_WAIT_SECONDS="60", ABOVE_TRIGGER_ACTION="skip").items():

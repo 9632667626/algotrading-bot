@@ -14,6 +14,9 @@ Repeat signals for the same strike/type:
   * new price, earlier entry still pending -> old entry cancelled, new one placed
   * new price, earlier trade already filled -> taken as a second trade
 
+"Avoid All" / "Avoid Nifty" / "Sensex avoid" / "Avoid CE": calls posted before it that aren't bought yet are
+discarded. "Typing mistake": the previous call is discarded and the next call replaces it.
+
 "Risky Exit Now @ 160" from the channel: remove the GTT and sell the call it is about at the current price.
 If it isn't clear which call is meant, nothing is sold and you get an alert.
 
@@ -31,7 +34,7 @@ import uuid
 from .brokers import TERMINAL, PaperBroker
 from .config import EXCHANGE_FOR_DEFAULT_TICK, Settings, now_ist
 from .instruments import EXCHANGE_FOR, Instrument, InstrumentResolver
-from .signal_parser import ExitCall, mentions_exit, parse_exit, parse_signal
+from .signal_parser import AvoidCall, ExitCall, mentions_exit, parse_avoid, parse_exit, parse_mistake, parse_signal
 from .store import Status, Trade
 
 logger = logging.getLogger(__name__)
@@ -39,6 +42,7 @@ logger = logging.getLogger(__name__)
 GTT_CHECK_EVERY_SECONDS = 15
 REPLACE_CANCEL_WAIT_SECONDS = 10
 EXIT_MESSAGE_REASON = "exit message from channel"
+DISCARDED = "discarded: "           # starts the note of a call dropped by "avoid" or "typing mistake"
 EXIT_LOG = "[RISKY EXIT]"           # every log line about an exit message starts with this
 FUNDS_REFRESH_TRIES = 4             # Kite can take a moment to free the money of a cancelled order
 
@@ -60,6 +64,7 @@ class TradeManager:
         self._stopping = False
         self._signal_lock = asyncio.Lock()
         self._busy: set[str] = set()    # trades being cancelled/exited right now: the monitor leaves them alone
+        self._correcting: dict | None = None   # "typing mistake" seen: the next call replaces this one
         self._cancelled_entry = False   # an entry was just cancelled: Kite may still show its money as used
         self._last_gtt_check = 0.0
         # Set by the Telegram listener once logged in: async fn(text) that sends you a message.
@@ -231,6 +236,10 @@ class TradeManager:
             return  # one combined alert is sent after all slices are placed
         if split and status == Status.REPLACED and trade.slice_no != 1:
             return
+        if status == Status.SKIPPED and (note or "").startswith(DISCARDED):
+            if split:
+                self._group_closed(trade)
+            return  # the avoid/mistake message gets one combined alert
         if split and status == Status.CLOSED:
             self._group_closed(trade)
             return
@@ -247,7 +256,7 @@ class TradeManager:
         parts = [f"{icon} [{self.s.trade_mode.upper()}] {trade.tradingsymbol or trade.signal_key}: {status}"
                  f"{self._slice_label(trade)}"]
         if status == Status.ENTRY_PENDING:
-            parts.append(f"BUY {trade.quantity} {trade.entry_order_type} trigger {trade.entry_trigger} "
+            parts.append(f"BUY {trade.quantity} {trade.entry_order_type} trigger {trade.order_trigger or trade.entry_trigger} "
                          f"limit {trade.entry_limit} | SL {trade.stoploss}"
                          + (f" | target {trade.signal_target}" if trade.signal_target else ""))
         if status == Status.PROTECTED:
@@ -333,13 +342,26 @@ class TradeManager:
                 logger.warning("Telegram message %s was already processed earlier; ignored", message_ref)
                 return None
 
+        chat = message_ref.rsplit(":", 1)[0] if message_ref and ":" in message_ref else None
+        signal = parse_signal(text)
+        if self.s.mistake_on_message and parse_mistake(text):
+            async with self._signal_lock:
+                await self._handle_mistake(text, signal_id, chat, reply_to, with_call=signal is not None)
+            if signal is None:
+                return None
+        elif self.s.avoid_on_message and (avoid := parse_avoid(text)) is not None:
+            async with self._signal_lock:
+                await self._handle_avoid(avoid, text, signal, signal_id, chat, reply_to)
+            exit_too = parse_exit(text)
+            if exit_too is None or "exit" not in text.lower():
+                return None
+
         exit_call = parse_exit(text) if self.s.exit_on_message else None
         if exit_call is not None:
             async with self._signal_lock:
                 await self._handle_exit_message(exit_call, text, signal_id, message_ref, reply_to)
             return None
 
-        signal = parse_signal(text)
         if signal is None:
             logger.info("Ignored message (not a signal): %r", (text or "")[:120])
             self._decide(signal_id, "NOT_A_SIGNAL")
@@ -353,6 +375,12 @@ class TradeManager:
 
         async with self._signal_lock:  # one signal at a time through the checks
             context = None
+            fix, wrong = self._take_correction(signal, chat)
+            if wrong:                                   # same option, already bought: correct it, don't buy again
+                for i, t in enumerate(wrong):
+                    t.entry_trigger = signal.entry_trigger
+                    await self._update_trade(t, signal, signal_id, announce=(i == 0))
+                return None
             if not self.s.allow_duplicate_signals:
                 running = self.store.active_for_key(signal.key, self.s.trade_mode)
                 same = [t for t in running if abs(t.entry_trigger - signal.entry_trigger) < 1e-6]
@@ -390,6 +418,8 @@ class TradeManager:
                     logger.info("Signal %s @ %s has a new entry price while an earlier trade is open; "
                                 "taking it as a separate trade", signal.key, signal.entry_trigger)
                     context = "second trade on this strike (earlier trade still open)"
+            if fix:
+                context = f"replaces {fix['name']} (typing mistake)"
 
             trade = Trade(
                 id=uuid.uuid4().hex[:12], signal_key=signal.key, underlying=signal.underlying,
@@ -529,25 +559,30 @@ class TradeManager:
         return True, f"GTT {trade.gtt_id} now: SL {sl_trigger} (limit {sl_limit}) / target {target}"
 
     async def _replace_pending(self, old: Trade, new_price: float, signal=None) -> bool:
+        """Cancel a not-yet-filled entry because a new price came for the same strike."""
+        return await self._cancel_pending(old, Status.REPLACED, self._change_note(old, signal, new_price))
+
+    async def _cancel_pending(self, old: Trade, status: str, note: str) -> bool:
         self._busy.add(old.id)     # so the monitor can't handle the same fill a second time
         try:
-            return await self._replace_pending_now(old, new_price, signal)
+            return await self._cancel_pending_now(old, status, note)
         finally:
             self._busy.discard(old.id)
 
-    async def _replace_pending_now(self, old: Trade, new_price: float, signal=None) -> bool:
-        """Cancel a not-yet-filled entry because a new price came for the same strike.
+    async def _cancel_pending_now(self, old: Trade, final: str, note: str) -> bool:
+        """Cancel an entry that isn't bought yet and end the trade as `final`.
 
-        Returns True when it is safe to place the new entry: the old one is cancelled
-        with nothing filled, or it filled in the meantime (then it gets its own GTT and
-        the new signal becomes a second trade). Returns False if the state is unknown.
+        Returns True when the state is certain: it is cancelled with nothing filled, or it filled in
+        the meantime (then it gets its own SL/target GTT and stays open). False = state unknown.
         """
         if old.status == Status.QUEUED:
-            self._finish(old, Status.REPLACED, self._change_note(old, signal, new_price))
+            self._finish(old, final, note)
             return True
+        if old.status != Status.ENTRY_PENDING:
+            return True               # it was bought or ended while we got here
 
-        logger.info("[%s] New price %s for %s: cancelling pending entry %s @ %s", old.id, new_price,
-                    old.signal_key, old.entry_order_id, old.entry_trigger)
+        logger.info("[%s] Cancelling pending entry %s for %s @ %s: %s", old.id, old.entry_order_id,
+                    old.signal_key, old.entry_trigger, note)
         try:
             await asyncio.to_thread(self.broker.cancel_order, old.entry_order_id)
         except Exception:
@@ -570,7 +605,7 @@ class TradeManager:
                         logger.info("[%s] Old entry filled %s before the cancel; protecting it", old.id, filled)
                         await self._protect(old, filled, float(order.get("average_price") or 0))
                     else:
-                        self._finish(old, Status.REPLACED, self._change_note(old, signal, new_price))
+                        self._finish(old, final, note)
                     return True
             if loop.time() >= deadline:
                 return False
@@ -629,7 +664,7 @@ class TradeManager:
             return
 
         # 2. Is the price already above the trigger?
-        trigger = inst.round_nearest(trade.entry_trigger)
+        trigger = trade.order_trigger = inst.round_nearest(trade.entry_trigger + p.entry_trigger_offset)
         ltp = None
         if not self._offline_paper:
             try:
@@ -640,7 +675,8 @@ class TradeManager:
         trade.ltp_at_signal = ltp
 
         if ltp is not None and ltp >= trigger:
-            too_far = p.max_chase_points > 0 and ltp - trigger > p.max_chase_points
+            above = round(ltp - trade.entry_trigger, 2)      # measured from the price in the call
+            too_far = p.max_chase_points > 0 and above > p.max_chase_points
             if self.s.above_trigger_action == "market" and not too_far:
                 # "Market" entry as a marketable LIMIT (LTP + buffer): fills at the best available
                 # price like a market order, but can never fill far above the LTP in a thin option.
@@ -651,9 +687,9 @@ class TradeManager:
                             "SL stays %s, target = fill + %g", trade.id, ltp, trigger, limit, trade.stoploss,
                             p.target_points)
             else:
-                reason = (f"{ltp - trigger:g} points above, more than MAX_CHASE_POINTS {p.max_chase_points:g}"
+                reason = (f"{above:g} points above, more than MAX_CHASE_POINTS {p.max_chase_points:g}"
                           if too_far else "ABOVE_TRIGGER_ACTION=skip")
-                self._finish(trade, Status.SKIPPED, f"LTP {ltp} already above entry {trigger} ({reason})")
+                self._finish(trade, Status.SKIPPED, f"LTP {ltp} already above entry {trade.entry_trigger:g} ({reason})")
                 return
         else:
             order_type, trigger_price = "SL", trigger
@@ -772,6 +808,92 @@ class TradeManager:
                     tradingsymbol=inst.tradingsymbol, exchange=inst.exchange, ltp=ltp)
         self._finish(trade, Status.ENTRY_PENDING, self._reduced_note(trade, lots))
         logger.info("[%s] Entry order id %s", trade.id, order_id)
+
+    # ------------------------------------------------------------------ "Avoid All" / "Typing mistake"
+    def _posted_calls(self, chat: str | None) -> list[Trade]:
+        """Active trades from this channel, oldest first."""
+        def same_chat(t: Trade) -> bool:
+            ref = t.telegram_message_id or ""
+            return not chat or ":" not in ref or ref.rsplit(":", 1)[0] == chat
+        return sorted((t for t in self.store.active() if self._mine(t) and same_chat(t)), key=lambda t: t.created_at)
+
+    async def _discard(self, trades: list[Trade], why: str) -> tuple[list[str], list[str], list[str]]:
+        """Drop these calls if they aren't bought yet. Returns names of (discarded, bought, unknown)."""
+        waiting = [t for t in trades if t.status in (Status.QUEUED, Status.ENTRY_PENDING)]
+        sure = dict(zip((t.id for t in waiting), await asyncio.gather(
+            *(self._cancel_pending(t, Status.SKIPPED, DISCARDED + why) for t in waiting))))
+        gone, bought, unknown = [], [], []
+        for t in trades:
+            name = f"{self._call_name(t)} @ {t.entry_trigger:g}"
+            if not sure.get(t.id, True):
+                unknown.append(name)
+            elif t.status in Status.IN_POSITION:
+                bought.append(name)
+            else:
+                gone.append(name)
+        unique = lambda names: list(dict.fromkeys(names))      # noqa: E731  (a split call is one call)
+        return unique(gone), unique(bought), unique(unknown)
+
+    def _report_discard(self, log: str, title: str, text: str, signal_id, decision: str, lines: list[str],
+                        gone, bought, unknown, trade: Trade | None) -> None:
+        if gone:
+            lines.append("Discarded, order cancelled: " + ", ".join(gone))
+        if bought:
+            lines.append("\U0001f6a8 ALREADY BOUGHT, NOT sold: " + ", ".join(bought)
+                         + "\nSL and target stay active. Exit in Kite yourself if you want to get out.")
+        if unknown:
+            lines.append("\U0001f6a8 ACTION NEEDED: could not confirm the cancel of " + ", ".join(unknown)
+                         + ". Check its buy order in Kite.")
+        message = "\n".join(lines)
+        said = " ".join(text.split())[:120]
+        logger.warning("%s %s | message: %r", log, message.replace("\n", " "), said)
+        self._decide(signal_id, decision, message, trade.id if trade else None)
+        self._send(f"{title}  [{self.s.trade_mode.upper()}]\n{text.strip()[:150]}\n{message}", trade)
+
+    async def _handle_avoid(self, avoid: AvoidCall, text: str, signal, signal_id, chat, reply_to) -> None:
+        calls = [t for t in self._posted_calls(chat) if avoid.fits(t.underlying, t.strike, t.option_type)]
+        target = signal.key if signal is not None else None     # the message repeats the call to avoid
+        if target is None and avoid == AvoidCall() and reply_to and self.signals is not None:
+            target = self.signals.key_of_message(reply_to)      # a reply to the call to avoid
+        if target is not None:
+            calls = [t for t in calls if t.signal_key == target]
+        gone, bought, unknown = await self._discard(calls, "channel said avoid")
+        lines = [] if calls else [f"No waiting or running call to discard ({target or avoid.names})."]
+        if signal is not None:
+            lines.append(f"{self._call_text(signal)} in this message is not bought.")
+        self._report_discard("[AVOID]", "\U0001f6ab AVOID MESSAGE", text, signal_id, "AVOID", lines,
+                             gone, bought, unknown, calls[0] if calls else None)
+
+    async def _handle_mistake(self, text: str, signal_id, chat, reply_to, with_call: bool) -> None:
+        """The previous call is wrong: drop it now, so a wrong price can't be bought, and let the next call replace it."""
+        previous = self.signals.previous_call(signal_id, chat) if self.signals is not None else None
+        key = previous["key"] if previous else None
+        entry = previous["entry"] if previous else None
+        if reply_to and self.signals is not None:
+            replied = self.signals.key_of_message(reply_to)
+            if replied and replied != key:
+                key, entry = replied, None
+        calls = [t for t in self._posted_calls(chat)
+                 if t.signal_key == key and (entry is None or abs(t.entry_trigger - entry) < 1e-6)]
+        gone, bought, unknown = await self._discard(calls, "channel said typing mistake")
+        lines = [] if calls else ["The previous call isn't waiting or running" + (f" ({key})." if key else ".")]
+        lines.append("The corrected call is in this message." if with_call else "The next call will replace it.")
+        self._correcting = dict(key=key, name=(gone + bought + unknown + [key or "the previous call"])[0], chat=chat,
+                                day=now_ist().date(), ids=[t.id for t in calls if t.status in Status.IN_POSITION])
+        self._report_discard("[MISTAKE]", "\u270f\ufe0f TYPING MISTAKE", text, signal_id, "MISTAKE", lines,
+                             gone, bought, unknown, calls[0] if calls else None)
+
+    def _take_correction(self, signal, chat) -> tuple[dict | None, list[Trade]]:
+        """(the call this signal corrects, its trades if the same option is already bought)."""
+        fix = self._correcting
+        if fix is None or fix["chat"] != chat:
+            return None, []
+        self._correcting = None
+        if fix["day"] != now_ist().date():
+            return None, []
+        logger.warning("[MISTAKE] %s is replaced by %s", fix["name"], self._call_text(signal))
+        held = [t for t in map(self.store.trades.get, fix["ids"]) if t and t.status in Status.IN_POSITION]
+        return fix, held if fix["key"] == signal.key else []
 
     # ------------------------------------------------------------------ "Risky Exit Now @ 160"
     async def _handle_exit_message(self, call: ExitCall, text: str, signal_id, message_ref, reply_to) -> None:

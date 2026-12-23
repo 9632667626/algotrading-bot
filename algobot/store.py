@@ -59,6 +59,7 @@ class Trade:
     tick_size: float | None = None
     quantity: int | None = None
     requested_lots: int | None = None     # configured lots, set only when funds reduced the order
+    order_trigger: float | None = None    # the buy trigger sent to Kite: entry_trigger + ENTRY_TRIGGER_OFFSET
     entry_order_id: str | None = None
     entry_order_type: str | None = None
     entry_limit: float | None = None

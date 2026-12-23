@@ -168,3 +168,66 @@ def parse_exit(text: str | None) -> ExitCall | None:
 def mentions_exit(text: str | None) -> bool:
     """Says something about exiting or risk, but isn't an instruction to sell now and isn't a new call."""
     return bool(_MENTION_RE.search(text or "")) and parse_exit(text) is None and parse_signal(text) is None
+
+
+# ---- "Avoid", "Avoid All", "Avoid Sensex", "Nifty avoid", "Avoid CE": discard calls posted before it
+_AVOID_WORD = r"\b(?:avoid|avoide|aviod|avod)\b"
+_NAME = r"(?:bank\s*nifty|fin\s*nifty|midcp\s*nifty|nifty|sensex|bankex|\d{4,6}\s*(?:ce|pe)|\d{4,6}|ce|pe)\b"
+_FILLER = r"(?:and|&|,|/|-|:|!|the|all|both|calls?|trades?|these|this|that|above|previous|last|for|today|now|please|pls)"
+_NAMES_AFTER = re.compile(_AVOID_WORD + r"((?:\s*(?:" + _NAME + "|" + _FILLER + r"))*)", re.IGNORECASE)
+_NAMES_BEFORE = re.compile(r"((?:(?:" + _NAME + "|" + _FILLER + r")\s*)*)" + _AVOID_WORD, re.IGNORECASE)
+# Advice, not a command about a call: "avoid big quantity", "avoid overtrading", "don't avoid", "avoid exit"
+_NOT_AVOID_RE = re.compile(
+    _AVOID_WORD + r"[ \t]+(?:\w+[ \t]+){0,2}?(?:qty|quantity|lots?|loss(?:es)?|over\w*|greed\w*|revenge|rumou?rs?|panic|exit|mistakes|"
+    r"averag\w*|risk|trading|hero|fomo)\b|\b(?:don'?t|do\s+not|not|never|no\s+need\s+to)\s+" + _AVOID_WORD
+    + r"|" + _AVOID_WORD + r"[^\n]*\?|" + _AVOID_WORD + r"[ \t]+(?:(?:if|when|once)\b|(?:above|below)[ \t]+@?[ \t]*\d)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class AvoidCall:
+    """Which calls to discard. Empty sets = every call posted before."""
+    underlyings: frozenset = frozenset()
+    strikes: frozenset = frozenset()
+    option_types: frozenset = frozenset()
+
+    def fits(self, underlying: str, strike: int, option_type: str) -> bool:
+        return ((not self.underlyings or underlying in self.underlyings)
+                and (not self.strikes or strike in self.strikes)
+                and (not self.option_types or option_type in self.option_types))
+
+    @property
+    def names(self) -> str:
+        parts = sorted(self.underlyings) + [str(x) for x in sorted(self.strikes)] + sorted(self.option_types)
+        return " ".join(parts) or "all"
+
+
+def parse_avoid(text: str | None) -> AvoidCall | None:
+    text = (text or "").replace("\u2019", "'")
+    if not re.search(_AVOID_WORD, text, re.IGNORECASE) or _NOT_AVOID_RE.search(text):
+        return None
+    # Only names next to the word count: "Avoid Nifty, hold Sensex" is about Nifty.
+    near = " ".join(m.group(1) for r in (_NAMES_AFTER, _NAMES_BEFORE) for m in r.finditer(text))
+    return AvoidCall(
+        underlyings=frozenset(_UNDERLYINGS[re.sub(r"\s+", "", n).upper()] for n in _HINT_UNDERLYING_RE.findall(near)),
+        strikes=frozenset(int(n) for n in re.findall(r"\b(\d{4,6})(?=\s*(?:ce|pe)?\b)", near, re.IGNORECASE)),
+        option_types=frozenset(n.upper() for n in _HINT_TYPE_RE.findall(near)),
+    )
+
+
+# ---- "Typing mistake" / "Mistake": the previous call was wrong, the next call replaces it
+_TYPING_MISTAKE_RE = re.compile(r"\b(?:typing|type|typed|typo\w*|spelling)\s*(?:mistake?s?|mistak\w*|error)\b|\btypo\b", re.IGNORECASE)
+_MISTAKE_RE = re.compile(r"\b(?:mistake|mistak|mistaken|mistakenly)\b", re.IGNORECASE)
+_NOT_MISTAKE_RE = re.compile(
+    r"\b(?:no|not\s+a|don'?t|do\s+not|never|avoid|biggest|big|common|same|repeat|learn\w*|your|my|every|any)\s+(?:\w+\s+){0,3}mistake\b"
+    r"|\bmistake\b[^\n]*\?", re.IGNORECASE)
+
+
+def parse_mistake(text: str | None) -> bool:
+    text = (text or "").replace("\u2019", "'")
+    if re.search(r"\bno\s+typing\s+mistake\b", text, re.IGNORECASE):
+        return False
+    if _TYPING_MISTAKE_RE.search(text):
+        return True
+    # A lone "mistake" counts in a short message (or together with the corrected call), not in long advice.
+    return bool(_MISTAKE_RE.search(text)) and not _NOT_MISTAKE_RE.search(text) \
+        and (len(text.split()) <= 8 or parse_signal(text) is not None)

@@ -122,6 +122,9 @@ class Settings:
     poll_interval_seconds: float
     min_lots_per_trade: int = 1        # funds cover fewer lots than this: skip the call
     funds_reserve: float = 0.0         # rupees to always leave unused in the account
+    entry_trigger_offset: float = 1.0  # "above 160" -> the buy triggers at 161
+    avoid_on_message: bool = True      # "Avoid All": discard calls that aren't bought yet
+    mistake_on_message: bool = True    # "Typing mistake": the next call replaces the previous one
     exit_on_message: bool = True       # "Risky Exit Now @ 160" from the channel: sell at the current price
     exit_message_buffer: float = 2.0   # lowest price accepted = current price - this; fills at the best price
     track_premium: bool = True         # record how high each call goes before its SL (reads prices only)
@@ -163,6 +166,8 @@ class Settings:
             problems.append("PREMIUM_TRACK_SECONDS must be at least 1")
         if self.funds_reserve < 0:
             problems.append("FUNDS_RESERVE cannot be negative")
+        if self.entry_trigger_offset < 0:
+            problems.append("ENTRY_TRIGGER_OFFSET cannot be negative")
         if self.entry_limit_buffer <= 0:
             problems.append("ENTRY_LIMIT_BUFFER must be greater than 0")
         if self.sl_trigger_offset < 0:
@@ -200,7 +205,7 @@ class Settings:
 
 # Settings that can be set per underlying: SENSEX_TARGET_POINTS=20, NIFTY_LOTS_PER_TRADE=2, ...
 PER_UNDERLYING = {
-    "lots_per_trade": int, "entry_limit_buffer": float, "target_points": float, "sl_trigger_offset": float,
+    "lots_per_trade": int, "entry_trigger_offset": float, "entry_limit_buffer": float, "target_points": float, "sl_trigger_offset": float,
     "sl_limit_buffer": float, "max_chase_points": float, "market_entry_buffer": float,
     "market_entry_timeout_seconds": int, "exit_chase_offset": float, "max_qty_per_order": int,
     "max_lots_per_order": int, "min_lots_per_trade": int,
@@ -278,6 +283,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
         poll_interval_seconds=_float("POLL_INTERVAL_SECONDS", 2.0),
         min_lots_per_trade=_int("MIN_LOTS_PER_TRADE", 1),
         funds_reserve=_float("FUNDS_RESERVE", 0.0),
+        entry_trigger_offset=_float("ENTRY_TRIGGER_OFFSET", 1.0),
+        avoid_on_message=_bool("AVOID_ON_MESSAGE", True),
+        mistake_on_message=_bool("MISTAKE_ON_MESSAGE", True),
         exit_on_message=_bool("EXIT_ON_MESSAGE", True),
         exit_message_buffer=_float("EXIT_MESSAGE_BUFFER", 2.0),
         track_premium=_bool("TRACK_PREMIUM", True),

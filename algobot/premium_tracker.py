@@ -190,6 +190,10 @@ class PremiumTracker:
         if target is None and row["start_price"] is not None:
             row["target"] = round(row["start_price"] + p.target_points, 2)
 
+    def _entry(self, row: dict) -> float:
+        """Where the bot buys this call: "above 160" -> 161."""
+        return row["signal_entry"] + self.s.for_underlying(row["underlying"]).entry_trigger_offset
+
     async def _find_option(self, row: dict) -> None:
         inst = await asyncio.to_thread(self.resolver.resolve, row["underlying"], row["strike"], row["option_type"])
         row["tradingsymbol"], row["exchange"] = inst.tradingsymbol, inst.exchange
@@ -268,10 +272,11 @@ class PremiumTracker:
         row["last_premium"], row["last_checked_at"] = ltp, at
 
         if row["status"] == WAITING:
-            if max(ltp, new_high or 0) < row["signal_entry"]:
+            entry = self._entry(row)
+            if max(ltp, new_high or 0) < entry:
                 return
             # Already above the entry when the call came: that price is the fair starting point.
-            self._begin(row, max(ltp, row["signal_entry"]) if first else row["signal_entry"], at)
+            self._begin(row, max(ltp, entry) if first else entry, at)
             new_low = None                       # that dip can be from before the entry
         sl = row["sl_trigger"]
         sl_hit = ltp <= sl or (new_low is not None and new_low <= sl)
@@ -299,7 +304,7 @@ class PremiumTracker:
             when = c["date"]
             if _hms(when) < since:                # the minute that was already partly checked
                 continue
-            at, entry = _hms(when), row["signal_entry"]
+            at, entry = _hms(when), self._entry(row)
             if row["status"] == WAITING:
                 if c["high"] < entry:
                     continue

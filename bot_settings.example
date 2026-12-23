@@ -45,7 +45,9 @@ LOTS_PER_TRADE=1
 # PAPER_FUNDS=200000
 # Live mode requires NRML (the exit GTT is NRML)
 ORDER_PRODUCT=NRML
-# Entry: BUY SL, trigger = signal price, limit = trigger + buffer
+# Entry: BUY SL, trigger = signal price + ENTRY_TRIGGER_OFFSET, limit = trigger + ENTRY_LIMIT_BUFFER
+#   e.g. "above 160" -> trigger 161 -> limit 162
+ENTRY_TRIGGER_OFFSET=1
 ENTRY_LIMIT_BUFFER=1
 # Target = the target in the message ("Target: 162"); if the message has none, average fill + TARGET_POINTS
 TARGET_POINTS=10
@@ -110,6 +112,12 @@ TELEGRAM_ALERTS=true
 # Optional safety cap on quantity per order
 # MAX_QTY_PER_ORDER=1800
 POLL_INTERVAL_SECONDS=2
+
+# ---- Avoid and typing mistake -----------------------------------------
+# "Avoid All", "Avoid Nifty", "Sensex avoid", "Avoid CE": discard earlier calls that aren't bought yet
+# AVOID_ON_MESSAGE=true
+# "Typing mistake": discard the previous call; the next call replaces it
+# MISTAKE_ON_MESSAGE=true
 
 # ---- Exit messages ---------------------------------------------------
 # "Risky Exit Now @ 160" from the channel: sell the running call at the current price

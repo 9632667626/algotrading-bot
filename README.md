@@ -64,6 +64,19 @@ exits on BFO. NIFTY and SENSEX calls can run at the same time. Any trade setting
 SENSEX by prefixing it, e.g. `SENSEX_TARGET_POINTS=20` (see `bot_settings.example`). Your Zerodha account
 needs the BSE F&O segment enabled.
 
+## Avoid and typing mistake
+
+**Avoid** discards calls posted earlier by the same channel that aren't bought yet (their Kite order is cancelled):
+`Avoid` / `Avoid All` = every call, `Avoid Nifty` / `Sensex avoid` / `Avoid CE` / `Avoid 25650PE` = only those. A
+call that is already bought is NOT sold: its SL and target stay, and you get an alert. Calls posted after the
+message are traded normally. Advice like "avoid big quantity" or "avoid overtrading" is ignored.
+
+**Typing mistake** (or `Mistake`, `Typo`) discards the previous call at once, and the next call replaces it. If the
+previous call was already bought: a corrected call for the same option updates its SL/target instead of buying
+again; for a different option the new call is traded and the bought one keeps its SL and target (with an alert).
+
+Log lines start with `[AVOID]` and `[MISTAKE]`.
+
 ## Exit messages from the channel
 
 The wording varies, so the keywords **Risky** and **Exit** decide: `Risky Exit Now @ 160`, `Risky Exit`, `Exit`,

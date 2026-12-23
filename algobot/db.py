@@ -229,6 +229,13 @@ class SignalRepository:
             c.execute("UPDATE signals SET decision=?, decision_reason=?, trade_id=COALESCE(?, trade_id) WHERE id=?",
                       (decision, reason, trade_id, signal_id))
 
+    def previous_call(self, before_id: int, chat: str | None) -> sqlite3.Row | None:
+        """Today's latest call posted before this message (in the same chat)."""
+        rows = self.db.query("""SELECT *, underlying || strike || option_type AS key FROM signals WHERE mode=? AND parsed_ok=1
+                                AND id < ? AND substr(received_at, 1, 10)=? ORDER BY id DESC""",
+                             (self.mode, before_id, _now()[:10]))
+        return next((r for r in rows if chat is None or (r["message_ref"] or "").startswith(chat + ":")), None)
+
     def key_of_message(self, message_ref: str) -> str | None:
         """The call (e.g. NIFTY25650CE) that a Telegram message was about."""
         rows = self.db.query("""SELECT underlying || strike || option_type AS k FROM signals
