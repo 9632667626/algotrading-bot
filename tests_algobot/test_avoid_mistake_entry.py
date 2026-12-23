@@ -21,7 +21,7 @@ F = frozenset
 # ------------------------------------------------------------- wording
 @pytest.mark.parametrize("text,und,strikes,types", [
     ("Avoid All", (), (), ()), ("avoid", (), (), ()), ("AVOID!!", (), (), ()), ("Avoid all calls", (), (), ()),
-    ("Avoid this call", (), (), ()), ("Aviod", (), (), ()), ("Plz avoid", (), (), ()), ("Avoid Risky", (), (), ()),
+    ("Avoid this call", (), (), ()), ("Aviod", (), (), ()), ("Plz avoid", (), (), ()), ("Ignore", (), (), ()), ("Ignore Sensex", ("SENSEX",), (), ()), ("Avoid Risky", (), (), ()),
     ("Avoid Sensex", ("SENSEX",), (), ()), ("Sensex avoid", ("SENSEX",), (), ()), ("avoid nifty", ("NIFTY",), (), ()),
     ("Nifty Avoid", ("NIFTY",), (), ()), ("Avoid CE", (), (), ("CE",)), ("PE avoid", (), (), ("PE",)),
     ("Avoid Nifty PE", ("NIFTY",), (), ("PE",)), ("Avoid 25650 ce", (), (25650,), ("CE",)),
@@ -35,7 +35,7 @@ def test_avoid_wordings(text, und, strikes, types):
     assert parse_exit(text) is None or text == "Avoid Risky"
 
 
-@pytest.mark.parametrize("text", ["Avoid big quantity", "Avoid overtrading", "Don't avoid", "Avoid exit", "Avoid mistakes",
+@pytest.mark.parametrize("text", ["Avoid big quantity", "Ignore the news", "Ignore SL", "Avoid overtrading", "Don't avoid", "Avoid exit", "Avoid mistakes",
                                   "Avoid loss", "Avoid if below 150", "Should we avoid?", "Holding Follow SL", CE, "", None])
 def test_not_an_avoid(text):
     assert parse_avoid(text) is None
@@ -267,3 +267,14 @@ def test_monitor_does_not_interfere(bot):
         await asyncio.gather(poll(), bot.mgr.handle_message("Avoid all", "c:99"), poll())
     run(go())
     assert bot.st(t) == [Status.SKIPPED] and bot.get(t).note == "discarded: channel said avoid"
+
+
+def test_real_messages_of_23_december(bot):
+    sensex = "Sensex 74400ce\n\nGood Above @ {}\n\nSl : {}"          # the day's calls, at this test's strike
+    a, b, c = (bot.post(sensex.format(*x)) for x in ((370, 330), (375, 335), (320, 300)))
+    assert bot.st(a, b, c) == [Status.REPLACED, Status.REPLACED, Status.ENTRY_PENDING]
+    assert bot.fake.placed[-1]["trigger_price"] == 321
+    bot.post("Ignore")
+    assert bot.st(c) == [Status.SKIPPED] and len(bot.fake.cancelled) == 3
+    bot.post("Avoid")
+    assert "No waiting or running call" in bot.sent[-1] and not bot.fake.sells()

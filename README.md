@@ -66,7 +66,7 @@ needs the BSE F&O segment enabled.
 
 ## Avoid and typing mistake
 
-**Avoid** discards calls posted earlier by the same channel that aren't bought yet (their Kite order is cancelled):
+**Avoid** (or **Ignore**) discards calls posted earlier by the same channel that aren't bought yet (their Kite order is cancelled):
 `Avoid` / `Avoid All` = every call, `Avoid Nifty` / `Sensex avoid` / `Avoid CE` / `Avoid 25650PE` = only those. A
 call that is already bought is NOT sold: its SL and target stay, and you get an alert. Calls posted after the
 message are traded normally. Advice like "avoid big quantity" or "avoid overtrading" is ignored.

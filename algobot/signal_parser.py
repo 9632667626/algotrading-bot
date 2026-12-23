@@ -171,7 +171,7 @@ def mentions_exit(text: str | None) -> bool:
 
 
 # ---- "Avoid", "Avoid All", "Avoid Sensex", "Nifty avoid", "Avoid CE": discard calls posted before it
-_AVOID_WORD = r"\b(?:avoid|avoide|aviod|avod)\b"
+_AVOID_WORD = r"\b(?:avoid|avoide|aviod|avod|ignore)\b"
 _NAME = r"(?:bank\s*nifty|fin\s*nifty|midcp\s*nifty|nifty|sensex|bankex|\d{4,6}\s*(?:ce|pe)|\d{4,6}|ce|pe)\b"
 _FILLER = r"(?:and|&|,|/|-|:|!|the|all|both|calls?|trades?|these|this|that|above|previous|last|for|today|now|please|pls)"
 _NAMES_AFTER = re.compile(_AVOID_WORD + r"((?:\s*(?:" + _NAME + "|" + _FILLER + r"))*)", re.IGNORECASE)
@@ -179,7 +179,7 @@ _NAMES_BEFORE = re.compile(r"((?:(?:" + _NAME + "|" + _FILLER + r")\s*)*)" + _AV
 # Advice, not a command about a call: "avoid big quantity", "avoid overtrading", "don't avoid", "avoid exit"
 _NOT_AVOID_RE = re.compile(
     _AVOID_WORD + r"[ \t]+(?:\w+[ \t]+){0,2}?(?:qty|quantity|lots?|loss(?:es)?|over\w*|greed\w*|revenge|rumou?rs?|panic|exit|mistakes|"
-    r"averag\w*|risk|trading|hero|fomo)\b|\b(?:don'?t|do\s+not|not|never|no\s+need\s+to)\s+" + _AVOID_WORD
+    r"averag\w*|news|noise|sl|stop\w*|targets?|risk|trading|hero|fomo)\b|\b(?:don'?t|do\s+not|not|never|no\s+need\s+to)\s+" + _AVOID_WORD
     + r"|" + _AVOID_WORD + r"[^\n]*\?|" + _AVOID_WORD + r"[ \t]+(?:(?:if|when|once)\b|(?:above|below)[ \t]+@?[ \t]*\d)", re.IGNORECASE)
 
 

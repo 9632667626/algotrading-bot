@@ -114,7 +114,7 @@ TELEGRAM_ALERTS=true
 POLL_INTERVAL_SECONDS=2
 
 # ---- Avoid and typing mistake -----------------------------------------
-# "Avoid All", "Avoid Nifty", "Sensex avoid", "Avoid CE": discard earlier calls that aren't bought yet
+# "Avoid All", "Avoid Nifty", "Sensex avoid", "Avoid CE", "Ignore": discard earlier calls that aren't bought yet
 # AVOID_ON_MESSAGE=true
 # "Typing mistake": discard the previous call; the next call replaces it
 # MISTAKE_ON_MESSAGE=true
