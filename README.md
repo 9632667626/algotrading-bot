@@ -64,6 +64,16 @@ exits on BFO. NIFTY and SENSEX calls can run at the same time. Any trade setting
 SENSEX by prefixing it, e.g. `SENSEX_TARGET_POINTS=20` (see `bot_settings.example`). Your Zerodha account
 needs the BSE F&O segment enabled.
 
+## STOP and RESUME
+
+Send **`STOP`** (or `Stop trading`, `Stop the bot`) as the whole message, in your own Telegram *Saved Messages* or in
+the signal channel. New calls are ignored and entries that aren't bought yet are cancelled. A call already bought is
+**not sold**: it keeps its SL and target, and exit messages still work. It stays stopped after a restart and on later
+days, until you send **`RESUME`**. A command sent while the bot is off is obeyed when it starts.
+
+`RESUME_IN_CHANNEL=false` limits RESUME to Saved Messages, for a channel where others can post. Saved Messages needs
+`TELEGRAM_MODE=user`. Ignored calls are still followed in `premium_tracking`. Log tag: `[STOP]`, table `trading_switch`.
+
 ## Avoid and typing mistake
 
 **Avoid** (or **Ignore**) discards calls posted earlier by the same channel that aren't bought yet (their Kite order is cancelled):

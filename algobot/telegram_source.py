@@ -57,7 +57,9 @@ async def _resolve_chat(client, ref: str):
             ) from exc
 
 
-async def run_user_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None) -> None:
+async def run_user_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None,
+                            on_command: Callable[[str], Awaitable[object]] | None = None,
+                            set_history: Callable | None = None) -> None:
     try:
         from telethon import TelegramClient, events
     except ImportError as exc:  # pragma: no cover
@@ -73,6 +75,18 @@ async def run_user_listener(s: Settings, on_message: Handler, set_notifier: Noti
         entity = await _resolve_chat(client, ref)
         chats.append(entity)
         logger.info("Telegram: listening to '%s' (id %s)", getattr(entity, "title", ref), entity.id)
+
+    if set_history:
+        async def history(since) -> list[tuple]:
+            """Messages since then: your Saved Messages and the signal chats (for STOP / RESUME sent while off)."""
+            out = []
+            for chat, source in [("me", "Saved Messages")] + [(c, "the channel") for c in chats]:
+                async for m in client.iter_messages(chat, limit=300):
+                    if m.date <= since:
+                        break
+                    out.append((m.date, m.raw_text or "", source))
+            return out
+        set_history(history)                               # before the notifier: that one signals "connected"
 
     if set_notifier:
         alert_to = _chat_ref(s.alert_chat) if s.alert_chat else "me"
@@ -94,6 +108,14 @@ async def run_user_listener(s: Settings, on_message: Handler, set_notifier: Noti
             await on_message(text, f"{event.chat_id}:{event.id}", f"{event.chat_id}:{reply}" if reply else None)
         except Exception:
             logger.exception("Error while handling Telegram message %s", event.id)
+
+    if on_command:
+        @client.on(events.NewMessage(chats=me.id))         # your own Saved Messages, nobody else can write there
+        async def _command(event):
+            try:
+                await on_command(event.raw_text or "")
+            except Exception:
+                logger.exception("Error while handling a command from Saved Messages")
 
     try:
         await client.run_until_disconnected()
@@ -162,8 +184,10 @@ async def run_bot_listener(s: Settings, on_message: Handler, set_notifier: Notif
             await app.stop()
 
 
-async def run_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None) -> None:
+async def run_listener(s: Settings, on_message: Handler, set_notifier: NotifierSetter | None = None,
+                       on_command: Callable[[str], Awaitable[object]] | None = None,
+                       set_history: Callable | None = None) -> None:
     if s.telegram_mode == "bot":
         await run_bot_listener(s, on_message, set_notifier)
     else:
-        await run_user_listener(s, on_message, set_notifier)
+        await run_user_listener(s, on_message, set_notifier, on_command, set_history)

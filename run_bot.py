@@ -198,8 +198,13 @@ async def run(settings) -> int:
         await ready.wait()            # messages that arrive during login are handled once trading starts
         await holder["manager"].handle_message(text, ref, reply_ref)
 
+    async def on_command(text):       # STOP / RESUME, from your own Saved Messages
+        await ready.wait()
+        await holder["manager"].handle_command(text)
+
     # Telegram first, so the login link can be sent to you.
-    listener = asyncio.create_task(run_listener(settings, on_message, set_notifier))
+    listener = asyncio.create_task(run_listener(settings, on_message, set_notifier, on_command,
+                                                lambda fn: holder.__setitem__("history", fn)))
     for _ in range(120):
         if notifier["fn"] or listener.done():
             break
@@ -230,7 +235,11 @@ async def run(settings) -> int:
                     settings.trade_mode.upper(), settings.lots_per_trade, settings.order_product,
                     settings.target_points, settings.entry_limit_buffer, settings.entry_cancel_time.strftime("%H:%M"))
         kite_state = "Kite OK" if token else "no Kite prices (paper dry-run)"
-        await notify(f"✅ Bot running ({settings.trade_mode.upper()}) - {kite_state}, listening for signals")
+        if holder.get("history"):
+            await manager.catch_up_commands(holder["history"])     # before any call is handled
+        blocked = manager.stopped_by_user()
+        await notify(f"✅ Bot running ({settings.trade_mode.upper()}) - {kite_state}, "
+                     + ("but TRADING IS STOPPED. Send RESUME to take calls." if blocked else "listening for signals"))
         ready.set()
         await listener
     finally:

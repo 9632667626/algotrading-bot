@@ -231,3 +231,14 @@ def parse_mistake(text: str | None) -> bool:
     # A lone "mistake" counts in a short message (or together with the corrected call), not in long advice.
     return bool(_MISTAKE_RE.search(text)) and not _NOT_MISTAKE_RE.search(text) \
         and (len(text.split()) <= 8 or parse_signal(text) is not None)
+
+
+# ---- commands: the WHOLE message must be the command, so "SL hit, stop" or "market may resume" do nothing
+_STOP_RE = re.compile(r"(?:(?:please|pls)\s+)?stop(?:\s+(?:the|bot|trad(?:e|es|ing)|now|for|today|day))*\s*[.!]*", re.IGNORECASE)
+_RESUME_RE = re.compile(r"resume\s*[.!]*", re.IGNORECASE)
+
+
+def parse_command(text: str | None) -> str | None:
+    """"STOP" (also "stop trading", "stop the bot") or "RESUME"."""
+    text = (text or "").strip()
+    return "STOP" if _STOP_RE.fullmatch(text) else "RESUME" if _RESUME_RE.fullmatch(text) else None

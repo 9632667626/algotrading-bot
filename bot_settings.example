@@ -113,6 +113,11 @@ TELEGRAM_ALERTS=true
 # MAX_QTY_PER_ORDER=1800
 POLL_INTERVAL_SECONDS=2
 
+# ---- STOP and RESUME -------------------------------------------------
+# Send STOP in your own Telegram Saved Messages or in the signal channel: no new calls until RESUME.
+# false = RESUME only from your Saved Messages. Use this if anyone else can post in the channel.
+# RESUME_IN_CHANNEL=true
+
 # ---- Avoid and typing mistake -----------------------------------------
 # "Avoid All", "Avoid Nifty", "Sensex avoid", "Avoid CE", "Ignore": discard earlier calls that aren't bought yet
 # AVOID_ON_MESSAGE=true

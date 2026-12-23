@@ -125,6 +125,7 @@ class Settings:
     entry_trigger_offset: float = 1.0  # "above 160" -> the buy triggers at 161
     avoid_on_message: bool = True      # "Avoid All": discard calls that aren't bought yet
     mistake_on_message: bool = True    # "Typing mistake": the next call replaces the previous one
+    resume_in_channel: bool = True     # RESUME also works in the signal channel (anyone who can post there)
     exit_on_message: bool = True       # "Risky Exit Now @ 160" from the channel: sell at the current price
     exit_message_buffer: float = 2.0   # lowest price accepted = current price - this; fills at the best price
     track_premium: bool = True         # record how high each call goes before its SL (reads prices only)
@@ -286,6 +287,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         entry_trigger_offset=_float("ENTRY_TRIGGER_OFFSET", 1.0),
         avoid_on_message=_bool("AVOID_ON_MESSAGE", True),
         mistake_on_message=_bool("MISTAKE_ON_MESSAGE", True),
+        resume_in_channel=_bool("RESUME_IN_CHANNEL", True),
         exit_on_message=_bool("EXIT_ON_MESSAGE", True),
         exit_message_buffer=_float("EXIT_MESSAGE_BUFFER", 2.0),
         track_premium=_bool("TRACK_PREMIUM", True),

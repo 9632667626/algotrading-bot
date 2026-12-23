@@ -161,6 +161,14 @@ class Database:
                     )""")
                 c.execute("CREATE INDEX IF NOT EXISTS ix_events_trade ON events(trade_id)")
             c.execute(PREMIUM_TABLE)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS trading_switch (      -- STOP / RESUME commands, newest row = current state
+                    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                    at      TEXT NOT NULL,
+                    mode    TEXT NOT NULL,
+                    command TEXT NOT NULL,                       -- STOP / RESUME
+                    source  TEXT
+                )""")
             c.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
         self._sync_trade_columns()
 
@@ -386,6 +394,22 @@ class PremiumRepository:
     def decision(self, signal_id: int) -> dict | None:
         rows = self.db.query("SELECT decision, decision_reason FROM signals WHERE id=?", (signal_id,))
         return dict(rows[0]) if rows else None
+
+
+# ----------------------------------------------------------------------------- STOP / RESUME
+class SwitchRepository:
+    def __init__(self, db: Database, mode: str):
+        self.db = db
+        self.mode = mode
+
+    def last(self) -> dict | None:
+        rows = self.db.query("SELECT * FROM trading_switch WHERE mode=? ORDER BY id DESC LIMIT 1", (self.mode,))
+        return dict(rows[0]) if rows else None
+
+    def record(self, command: str, source: str) -> None:
+        with self.db.transaction() as c:
+            c.execute("INSERT INTO trading_switch (at, mode, command, source) VALUES (?, ?, ?, ?)",
+                      (_now(), self.mode, command, source))
 
 
 # ----------------------------------------------------------------------------- reports

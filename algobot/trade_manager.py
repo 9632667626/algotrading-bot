@@ -20,6 +20,9 @@ discarded. "Typing mistake": the previous call is discarded and the next call re
 "Risky Exit Now @ 160" from the channel: remove the GTT and sell the call it is about at the current price.
 If it isn't clear which call is meant, nothing is sold and you get an alert.
 
+STOP (in your Saved Messages or the channel): no new calls until RESUME, also on later days. Orders that aren't
+bought yet are cancelled; bought calls keep their SL and target. A command sent while the bot is off is obeyed at start.
+
 Funds: not enough for LOTS_PER_TRADE -> buy as many lots as the free funds cover.
 """
 
@@ -34,7 +37,8 @@ import uuid
 from .brokers import TERMINAL, PaperBroker
 from .config import EXCHANGE_FOR_DEFAULT_TICK, Settings, now_ist
 from .instruments import EXCHANGE_FOR, Instrument, InstrumentResolver
-from .signal_parser import AvoidCall, ExitCall, mentions_exit, parse_avoid, parse_exit, parse_mistake, parse_signal
+from .db import SwitchRepository
+from .signal_parser import AvoidCall, ExitCall, mentions_exit, parse_avoid, parse_command, parse_exit, parse_mistake, parse_signal
 from .store import Status, Trade
 
 logger = logging.getLogger(__name__)
@@ -43,6 +47,8 @@ GTT_CHECK_EVERY_SECONDS = 15
 REPLACE_CANCEL_WAIT_SECONDS = 10
 EXIT_MESSAGE_REASON = "exit message from channel"
 DISCARDED = "discarded: "           # starts the note of a call dropped by "avoid" or "typing mistake"
+STOP_LOG = "[STOP]"
+HOW_TO_RESUME = "Send RESUME (in the channel or your Saved Messages) to start again."
 EXIT_LOG = "[RISKY EXIT]"           # every log line about an exit message starts with this
 FUNDS_REFRESH_TRIES = 4             # Kite can take a moment to free the money of a cancelled order
 
@@ -64,6 +70,8 @@ class TradeManager:
         self._stopping = False
         self._signal_lock = asyncio.Lock()
         self._busy: set[str] = set()    # trades being cancelled/exited right now: the monitor leaves them alone
+        db = getattr(store, "db", None)
+        self.switch = SwitchRepository(db, settings.trade_mode) if db else None
         self._correcting: dict | None = None   # "typing mistake" seen: the next call replaces this one
         self._cancelled_entry = False   # an entry was just cancelled: Kite may still show its money as used
         self._last_gtt_check = 0.0
@@ -342,6 +350,12 @@ class TradeManager:
                 logger.warning("Telegram message %s was already processed earlier; ignored", message_ref)
                 return None
 
+        command = parse_command(text)
+        if command == "STOP" or (command == "RESUME" and self.s.resume_in_channel):
+            await self.handle_command(text, "the channel")
+            self._decide(signal_id, command)
+            return None
+
         chat = message_ref.rsplit(":", 1)[0] if message_ref and ":" in message_ref else None
         signal = parse_signal(text)
         if self.s.mistake_on_message and parse_mistake(text):
@@ -420,6 +434,15 @@ class TradeManager:
                     context = "second trade on this strike (earlier trade still open)"
             if fix:
                 context = f"replaces {fix['name']} (typing mistake)"
+
+            blocked = self._no_new_calls()
+            if blocked:
+                code, why = blocked
+                logger.warning("%s call ignored: %s | %s", STOP_LOG, self._call_text(signal), why)
+                self._decide(signal_id, code, why)
+                self._send(f"{self.index_tag(signal.underlying)}\n\u23f9 CALL IGNORED  [{self.s.trade_mode.upper()}]\n"
+                           f"{self._call_text(signal)}\nBecause {why}.")
+                return None
 
             trade = Trade(
                 id=uuid.uuid4().hex[:12], signal_key=signal.key, underlying=signal.underlying,
@@ -808,6 +831,84 @@ class TradeManager:
                     tradingsymbol=inst.tradingsymbol, exchange=inst.exchange, ltp=ltp)
         self._finish(trade, Status.ENTRY_PENDING, self._reduced_note(trade, lots))
         logger.info("[%s] Entry order id %s", trade.id, order_id)
+
+    # ------------------------------------------------------------------ STOP / RESUME
+    def stopped_by_user(self) -> bool:
+        last = self.switch.last() if self.switch else None
+        return bool(last) and last["command"] == "STOP"
+
+    def _no_new_calls(self) -> tuple[str, str] | None:
+        """(decision code, reason) while new calls must not be traded."""
+        if self.stopped_by_user():
+            return "STOPPED", "you stopped trading; send RESUME to start again"
+        return None
+
+    async def handle_command(self, text: str, source: str = "Saved Messages") -> bool:
+        """STOP or RESUME, from your own Saved Messages or the signal channel. Returns True if it was a command."""
+        command = parse_command(text)
+        if command is None or self.switch is None:
+            return False
+        logger.warning("%s %s received from %s", STOP_LOG, command, source)
+        if command == "STOP":
+            await self._stop_trading(source)
+        else:
+            await self._resume_trading(source)
+        return True
+
+    async def _stop_trading(self, source: str) -> None:
+        again = self.stopped_by_user()
+        if not again:
+            self.switch.record("STOP", source)       # at once: a call arriving right now is already refused
+            self._event("STOPPED_BY_USER", source=source)
+        async with self._signal_lock:                # an order being placed this moment is finished, then cancelled
+            gone, bought, unknown = await self._discard(self._posted_calls(None), "you stopped trading")
+        lines = [f"\u23f9 TRADING {'ALREADY ' if again else ''}STOPPED  [{self.s.trade_mode.upper()}]"]
+        self._stop_details(lines, gone, bought, unknown)
+        lines.append(f"New calls are ignored, also tomorrow. {HOW_TO_RESUME}")
+        logger.warning("%s %s", STOP_LOG, " | ".join(lines))
+        self._send("\n".join(lines))
+
+    @staticmethod
+    def _stop_details(lines: list[str], gone, bought, unknown) -> None:
+        if gone:
+            lines.append("Waiting orders cancelled: " + ", ".join(gone))
+        if bought:
+            lines.append("NOT sold, still open with SL and target: " + ", ".join(bought))
+        if unknown:
+            lines.append("\U0001f6a8 ACTION NEEDED: could not confirm the cancel of " + ", ".join(unknown) + ". Check Kite.")
+
+    async def _resume_trading(self, source: str) -> None:
+        async with self._signal_lock:
+            if self.stopped_by_user():
+                self.switch.record("RESUME", source)
+                self._event("RESUMED_BY_USER", source=source)
+                reply = "Taking new calls again. Calls posted while it was stopped are not taken."
+                if now_ist().time() >= self.s.entry_cancel_time:
+                    reply += f"\nNote: no new entries after {self.s.entry_cancel_time:%H:%M} today."
+            else:
+                reply = "The bot isn't stopped; it is already taking calls."
+        logger.warning("%s RESUME: %s", STOP_LOG, reply.replace("\n", " "))
+        self._send(f"\u25b6\ufe0f RESUME  [{self.s.trade_mode.upper()}]\n{reply}")
+
+    async def catch_up_commands(self, history) -> None:
+        """Obey a STOP or RESUME sent while the bot was off. `history(since)` -> [(time, text, source)]."""
+        if self.switch is None:
+            return
+        last = self.switch.last()
+        since = dt.datetime.fromisoformat(last["at"]) if last else now_ist() - dt.timedelta(days=4)
+        try:
+            found = [(at, parse_command(text), text, source) for at, text, source in await history(since) if at > since]
+        except Exception as exc:
+            logger.warning("%s could not read commands sent while the bot was off", STOP_LOG, exc_info=True)
+            self._send(f"\u26a0\ufe0f Could not check for STOP or RESUME sent while the bot was off ({exc}).\n"
+                       f"Trading is {'STOPPED' if self.stopped_by_user() else 'ON'}. Send the command again if that is wrong.")
+            return
+        found = [f for f in found if f[1] == "STOP" or (f[1] == "RESUME" and (self.s.resume_in_channel or f[3] != "the channel"))]
+        if found:
+            at, command, text, source = max(found, key=lambda f: f[0])
+            if (command == "STOP") != self.stopped_by_user():
+                logger.warning("%s %s was sent at %s while the bot was off", STOP_LOG, command, at)
+                await self.handle_command(text, source)
 
     # ------------------------------------------------------------------ "Avoid All" / "Typing mistake"
     def _posted_calls(self, chat: str | None) -> list[Trade]:
